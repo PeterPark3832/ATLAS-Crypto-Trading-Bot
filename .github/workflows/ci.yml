@@ -44,7 +44,7 @@ jobs:
         # 도달 불가 분기를 찾았다.
         # 선물 모듈(atlas_fut_*)은 처음부터 전부 넣는다 — 빠져 있는 동안 백테스트의 Optional 대입
         # 오류 1건이 CI에 보이지 않았다(tests/test_fut_ci_gates.py 가 목록 누락을 막는다).
-        run: mypy atlas_indicators.py atlas_learning.py atlas_regime.py capital_plan.py atlas_fut_config.py atlas_fut_core.py atlas_fut_exchange.py atlas_fut_backtest.py atlas_fut_main.py
+        run: mypy atlas_indicators.py atlas_learning.py atlas_regime.py capital_plan.py atlas_fut_config.py atlas_fut_core.py atlas_fut_exchange.py atlas_fut_backtest.py atlas_fut_main.py atlas_fut_paper.py
 
       - name: 보안 스캔 (HIGH만 차단)
         # MEDIUM 이하는 오탐 비중이 커서 차단하지 않는다.

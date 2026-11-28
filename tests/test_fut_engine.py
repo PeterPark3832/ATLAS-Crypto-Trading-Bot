@@ -584,16 +584,16 @@ def test_check_report_lists_regime_and_small_symbols():
     lines = fm.check_report(bot)
     assert any('장세' in ln for ln in lines)
     small = next(ln for ln in lines if '낼 수 없는 종목' in ln)
-    assert 'BTCUSDT(자산 $1,30' in small and 'ETHUSDT' not in small and 'AAVEUSDT(시세 없음)' in small
+    assert 'BTCUSDT(자산 $1,08' in small and 'ETHUSDT' not in small and 'AAVEUSDT(시세 없음)' in small
     # 시세가 빠진 종목이 있으면 '전 종목' 값을 단정하지 않는다 (빠진 게 BTC·ETH면 $1,300이 $400처럼 보인다)
     full = next(ln for ln in lines if ln.startswith('전 종목이 열리는 자산'))
-    assert '알 수 없음' in full and 'AAVEUSDT' in full and '19종목 기준 $1,30' in full
+    assert '알 수 없음' in full and 'AAVEUSDT' in full and '19종목 기준 $1,08' in full
     ex.mark['AAVEUSDT'] = 100.0
     full = next(ln for ln in fm.check_report(bot) if ln.startswith('전 종목이 열리는 자산'))
-    assert full.startswith('전 종목이 열리는 자산: $1,30') and 'BTCUSDT' in full
+    assert full.startswith('전 종목이 열리는 자산: $1,08') and 'BTCUSDT' in full
     del ex.mark['BTCUSDT']
     full = next(ln for ln in fm.check_report(bot) if ln.startswith('전 종목이 열리는 자산'))
-    assert '알 수 없음' in full and 'BTCUSDT' in full and '$1,30' not in full
+    assert '알 수 없음' in full and 'BTCUSDT' in full and '$1,08' not in full
     ex.mark.clear()
     assert any(ln == '전 종목이 열리는 자산: 알 수 없음 (시세를 받지 못함)' for ln in fm.check_report(bot))
 
@@ -610,18 +610,19 @@ def test_check_uses_the_real_order_sizing_path():
     ex.rules = lambda s: real.get(s, replace(RULES, symbol=s))
     ex.mark.update({'BTCUSDT': 65_123.35, 'ETHUSDT': 1_820.48})
     marks = bot.marks()
-    assert 'BTCUSDT' in fm.blocked_symbols(bot, 1_000.0, marks)         # 명목가 $50 = 최소 금액인데 0.001개 미만
+    assert 'BTCUSDT' in fm.blocked_symbols(bot, 1_000.0, marks)         # 명목가 $60 > 최소 금액 $50인데 0.001개 미만
     # 보류 사유도 실제 하한을 말해야 한다 — 최소 금액 $50이 아니라 최소 수량 0.001개 × 시세 ≈ $65
     why = bot._size('BTCUSDT', fm._probe_signal(65_123.35), 65_123.35, 1_000.0, 1.0, 0.0)[2]
-    assert '필요 약 $65' in why and '필요 $50' not in why          # (뒤의 '계산 $50.00'은 위험 기준 금액)
-    assert 'ETHUSDT' in fm.blocked_symbols(bot, 400.0, marks)           # 명목가 $20 → 0.010개 = $18.2
-    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 410.0, marks)
+    assert '필요 약 $65' in why and '필요 $50' not in why          # (뒤의 '계산 $60.00'은 위험 기준 금액)
+    assert 'ETHUSDT' in fm.blocked_symbols(bot, 333.0, marks)           # 명목가 $19.98 → 0.010개 = $18.2
+    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 340.0, marks)       # 명목가 $20.4 → 0.011개 = $20.03
     btc = fm.min_equity_for(bot, 'BTCUSDT', 65_123.35)
-    assert 1_302 < btc < 1_305                                           # 0.001개 × 시세 × (손절폭 10% ÷ 위험 0.5%)
+    assert 1_085 < btc < 1_088                                           # 0.001개 × 시세 × (손절폭 10% ÷ 위험 0.6%)
     assert 'BTCUSDT' not in fm.blocked_symbols(bot, btc, marks)
     assert 'BTCUSDT' in fm.blocked_symbols(bot, btc * 0.999, marks)
     assert abs(fm.min_equity_for(bot, 'BTCUSDT', 65_123.35, dds=0.5) - 2 * btc) < 6   # 낙폭 15%(위험 절반)면 두 배
-    # 금액이 최소 금액과 **정확히 같으면** 허용한다(바이낸스 기준도 '이상'): ETH 2,000 × 0.010개 = $20
+    # 금액이 최소 금액과 **정확히 같으면** 허용한다(바이낸스 기준도 '이상'): ETH 2,000 × 0.012개 = $24 = 최소 $24
+    real['ETHUSDT'] = replace(real['ETHUSDT'], min_notional=Decimal('24'))
     assert 'ETHUSDT' not in fm.blocked_symbols(bot, 400.0, {**marks, 'ETHUSDT': (2_000.0, 0.0)})
 
 
@@ -1066,9 +1067,9 @@ def test_number_parsers_fall_back():
     assert fm._dec('1.50') == Decimal('1.50')
 
 
-def test_at_most_six_positions_live():
-    """동시 보유는 6개까지. 숫자를 박아 둔다 — 6→7로 바꿔도 테스트가 통과하던 빈틈(2026-11-17 변이 시험)."""
-    for held, want in ((5, True), (6, False)):
+def test_at_most_four_positions_live():
+    """동시 보유는 4개까지(2026-11-21 6→4). 숫자를 박아 둔다 — 상한을 바꿔도 통과하던 빈틈(2026-11-17 변이 시험)."""
+    for held, want in ((3, True), (4, False)):
         bot, ex, store, msgs, clock = _bot()
         for i in range(held):
             store.put_position(f'P{i}USDT', {'strategy': 'S6', 'side': 1, 'qty': '1', 'entry': 100.0, 'sl': 90.0,
@@ -1078,7 +1079,7 @@ def test_at_most_six_positions_live():
         rep = bot.on_day_close()
         assert (len(rep['entries']) == 1) is want, held
         if not want:
-            assert any('6개 가득' in why for _, _, why in rep['skipped'])
+            assert any('4개 가득' in why for _, _, why in rep['skipped'])
 
 
 def test_market_fallback_with_no_fill_is_cleaned_up():

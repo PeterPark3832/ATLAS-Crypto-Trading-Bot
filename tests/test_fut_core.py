@@ -295,3 +295,14 @@ def test_trend_exit_needs_close_strictly_beyond_10_day_extreme():
     assert ec('S6', core.pack_daily(_flat_then(98.49, 1000.0)), 69) is True
     assert ec('SX', core.pack_daily(_flat_then(101.5, 1000.0)), 69) is False     # 직전 10일 최고가와 같음
     assert ec('SX', core.pack_daily(_flat_then(101.51, 1000.0)), 69) is True
+
+
+def test_sx_does_not_chase_after_25pct_drop():
+    """숏 추격 금지: 종가가 직전 20일 최고 종가보다 25% 이상 빠져 있으면 SX를 내지 않는다 (2026-11-27).
+    횡보 구간의 직전 20일 최고 종가 100.5 → 기준선 100.5 × 0.75 = 75.375. 값은 숫자로 박는다."""
+    sx = core.signal_sx
+    assert sx(core.pack_daily(_flat_then(75.375, 1000.0)), 69) is None          # 정확히 25% 하락 = 차단
+    assert sx(core.pack_daily(_flat_then(75.38, 1000.0)), 69) is not None      # 그보다 덜 빠짐 = 신호
+    assert sx(core.pack_daily(_flat_then(60.0, 1000.0)), 69) is None
+    # 롱(S6)에는 적용하지 않는다
+    assert core.signal_s6(core.pack_daily(_flat_then(112.0, 6000.0)), 69) is not None

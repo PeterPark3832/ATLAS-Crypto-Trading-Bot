@@ -4,14 +4,14 @@
  "data_cutoff_utc": "2026-11-17 08:00 (그 시각까지 끝난 4시간봉만 사용)",
  "now_ms": 1794902400000,
  "start_ms": 1609459200000,
- "risk": 0.005,
+ "risk": 0.006,
  "expect": {
-  "final": 17196.37,
-  "trades": 473,
-  "max_dd": 0.1166,
-  "cagr": 0.0967,
-  "pf": 1.48,
-  "win_rate": 0.43
+  "final": 17227.19,
+  "trades": 345,
+  "max_dd": 0.0918,
+  "cagr": 0.097,
+  "pf": 1.54,
+  "win_rate": 0.44
  },
  "params": {
   "ATR_PERIOD": 14,
@@ -32,12 +32,12 @@
   "FUT_MAKER_FEE": 0.0002,
   "FUT_MARGIN_TYPE": "ISOLATED",
   "FUT_MAX_COST_PER_R": 0.2,
-  "FUT_MAX_POSITIONS": 6,
+  "FUT_MAX_POSITIONS": 4,
   "FUT_MAX_SL_PCT": 0.2,
   "FUT_MMR": 0.005,
   "FUT_NOTIONAL_CAP_MULT": 25.0,
   "FUT_REGIME_SYMBOL": "BTCUSDT",
-  "FUT_RISK_PCT": 0.005,
+  "FUT_RISK_PCT": 0.006,
   "FUT_SLIP_BY_TIER": [
    0.0003,
    0.0008,
@@ -114,6 +114,8 @@
   "SIGNAL_WARMUP": 45,
   "SL_WORKING_TYPE": "MARK_PRICE",
   "STOP_SLIP_MULT": 1.5,
+  "SX_DROP_LOOKBACK": 20,
+  "SX_MAX_DROP": 0.25,
   "VOL_MA": 20
  }
 }

@@ -324,13 +324,17 @@ def signal_s6(p: DailyPack, j: int) -> Optional[Signal]:
 
 
 def signal_sx(p: DailyPack, j: int) -> Optional[Signal]:
-    """SX 숏: 종가가 직전 20일 최저가 이탈 + 종가 < 20일 VWAP (거래량 조건 없음)."""
+    """SX 숏: 종가가 직전 20일 최저가 이탈 + 종가 < 20일 VWAP (거래량 조건 없음).
+    단 종가가 직전 20일 최고 종가보다 25% 이상 빠져 있으면 내지 않는다(급락 끝 숏 추격 금지)."""
     if j < cfg.SIGNAL_WARMUP:
         return None
     dl, dh = p.don_l_entry[j - 1], p.don_h_exit[j - 1]
     if not _finite(dl, dh, p.atr[j], p.vwap[j]):
         return None
     if not (p.c[j] < dl and p.c[j] < p.vwap[j]):
+        return None
+    peak = max(p.c[j - cfg.SX_DROP_LOOKBACK:j])
+    if p.c[j] <= peak * (1 - cfg.SX_MAX_DROP):
         return None
     e = p.c[j]
     sl = min(dh, e + cfg.ATR_SL_MULT * p.atr[j])
