@@ -12,11 +12,11 @@ ATLAS Futures — 포트폴리오 백테스트
   · 익절: 지정가(메이커) — 0.05% 더 뚫어야 체결, 지정가로 진입한 봉에서는 익절 안 함
   · 한 봉에서 손절·익절이 다 닿으면 손절로 본다
   · 실제 펀딩비 기록을 8시간마다 정산
-  · 종목당 1포지션(단방향), 동시 6개, 일일 손실 한도, 낙폭 규칙
+  · 종목당 1포지션(단방향), 동시 4개, 일일 손실 한도, 낙폭 규칙
 
 실행:
   python atlas_fut_backtest.py --data-dir data/futures --fetch     # 데이터 받기 + 실행
-  python atlas_fut_backtest.py --data-dir data/futures --risk 0.005
+  python atlas_fut_backtest.py --data-dir data/futures --risk 0.006
 """
 
 from __future__ import annotations

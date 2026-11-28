@@ -140,15 +140,15 @@ def test_r3_backtest_daily_loss_limit_blocks_next_entries():
     assert not any(t.symbol == 'SOLUSDT' for t in tight.trades)
 
 
-def test_backtest_holds_at_most_six():
-    """동시 보유는 6개까지 — 7종목이 같은 날 신호를 내도 6개만 산다 (숫자를 박아 둔다)."""
+def test_backtest_holds_at_most_four():
+    """동시 보유는 4개까지 — 7종목이 같은 날 신호를 내도 4개만 산다 (숫자를 박아 둔다, 2026-11-21 6→4)."""
     closes, vols = _breakout_path([113.0, 114.0, 115.0])
     n = len(closes)
     now = T0 + n * DAY_MS
     data = {'BTCUSDT': bt.build_symbol(_h4_series([100.0] * n), [], [], now)}
     for s in ('ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT', 'ADAUSDT', 'DOGEUSDT', 'LINKUSDT'):
         data[s] = bt.build_symbol(_h4_series(closes, vols), [], [], now)
-    assert len({t.symbol for t in _run(data).trades}) == 6
+    assert len({t.symbol for t in _run(data).trades}) == 4
 
 
 def test_bar_touching_limit_or_stop_exactly_counts():

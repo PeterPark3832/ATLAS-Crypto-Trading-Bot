@@ -19,6 +19,7 @@ ATLAS Futures — 라이브 엔진 (바이낸스 USDⓈ-M, 롱·숏)
   observe  주문 없음. 매일 장세·신호·가상 수량만 기록 (API 키 불필요) ← 기본값
   testnet  바이낸스 선물 데모(demo-fapi.binance.com)에서 실제 주문
   live     실계좌. FUT_LIVE_CONFIRM 에 확인 문구가 있어야만 켜진다
+  paper    모의 매매. 실제 시세로 신호·체결을 계산하고 주문은 가상 거래소(atlas_fut_paper)에 낸다 (키·돈 불필요)
 
 실행:
   python atlas_fut_main.py            # 상시 실행 (systemd: deploy/atlas-fut.service)
@@ -51,12 +52,14 @@ import atlas_fut_config as cfg
 import atlas_fut_core as core
 from atlas_fut_core import DAY_MS, H4_MS, Bar
 from atlas_fut_exchange import BinanceAPIError, FuturesREST, algo_id_of, algo_status, fmt_dec, round_to
+from atlas_fut_paper import PaperExchange
 
 APP_DIR = Path(__file__).parent
 log = logging.getLogger('atlas_fut')
 
 CID_PREFIX = 'atl'          # 봇이 낸 주문의 client id 접두사 (E 진입, M 시장가 전환, S 손절, T 익절, X 청산)
 ORDER_NOT_FOUND = -2013     # 바이낸스 'Order does not exist'
+TRADING_MODES = ('testnet', 'live', 'paper')   # 주문을 내는 모드 (paper 는 가상 거래소에)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -89,9 +92,11 @@ class Settings:
     observe_equity: float
     key_source: str = 'FUT_API_KEY'
 
+    paper_equity: float = 1000.0
+
     @property
     def trading(self) -> bool:
-        return self.mode in ('testnet', 'live')
+        return self.mode in TRADING_MODES
 
 
 def load_settings(env: Optional[dict[str, str]] = None) -> Settings:
@@ -99,13 +104,15 @@ def load_settings(env: Optional[dict[str, str]] = None) -> Settings:
     if env is None:
         env = {**_read_env_file(APP_DIR / '.env'), **os.environ}
     mode = env.get('FUT_MODE', 'observe').strip().lower() or 'observe'
-    if mode not in ('observe', 'testnet', 'live'):
-        raise SystemExit(f'FUT_MODE={mode!r} — observe / testnet / live 중 하나여야 합니다')
+    if mode not in ('observe', 'testnet', 'live', 'paper'):
+        raise SystemExit(f'FUT_MODE={mode!r} — observe / paper / testnet / live 중 하나여야 합니다')
     if mode == 'live' and env.get('FUT_LIVE_CONFIRM', '') != cfg.FUT_LIVE_CONFIRM_PHRASE:
         raise SystemExit('실계좌(live) 모드는 .env에 FUT_LIVE_CONFIRM='
                          f'{cfg.FUT_LIVE_CONFIRM_PHRASE} 가 있어야 켜집니다')
-    default_url = cfg.FUT_LIVE_BASE_URL if mode in ('live', 'observe') else cfg.FUT_TESTNET_BASE_URL
+    default_url = cfg.FUT_LIVE_BASE_URL if mode in ('live', 'observe', 'paper') else cfg.FUT_TESTNET_BASE_URL
     base_url = env.get('FUT_BASE_URL', '').strip() or default_url
+    if mode == 'paper':
+        base_url = cfg.FUT_LIVE_BASE_URL     # 모의 매매는 항상 실제 시세 (데모 시세로는 신호가 실제와 달라진다)
     if mode == 'testnet' and 'fapi.binance.com' in base_url and 'demo' not in base_url and 'testnet' not in base_url:
         raise SystemExit('testnet 모드인데 실계좌 주소가 설정돼 있습니다 — FUT_BASE_URL을 확인하세요')
     key, secret = env.get('FUT_API_KEY', '').strip(), env.get('FUT_API_SECRET', '').strip()
@@ -116,6 +123,8 @@ def load_settings(env: Optional[dict[str, str]] = None) -> Settings:
         # 현물 봇 키에 Futures 권한이 켜져 있으면 그대로 같이 쓴다 (같은 계좌, 같은 서버 IP 제한).
         # FUT 키를 하나만 적은 경우는 섞지 않고 아래에서 멈춘다 — 반쯤 설정은 실수일 가능성이 크다.
         key, secret, key_source = spot_key, spot_secret, 'BINANCE_API_KEY (현물 봇과 공유)'
+    if mode == 'paper':
+        key, secret, key_source = '', '', '없음 (모의 매매 — 실제 시세, 주문은 가상)'
     if mode in ('testnet', 'live') and (not key or not secret):
         hint = (' — 데모 키는 demo.binance.com 에서 발급합니다' if mode == 'testnet'
                 else ' (둘 다 비우면 현물 봇의 BINANCE_API_KEY / SECRET 을 씁니다 — 그 키에 Futures 권한 필요)')
@@ -123,11 +132,12 @@ def load_settings(env: Optional[dict[str, str]] = None) -> Settings:
     if mode == 'testnet' and spot_key and key == spot_key:
         raise SystemExit('testnet 모드에 실계좌 키(BINANCE_API_KEY와 같은 값)가 들어 있습니다 — '
                          '데모 서버는 demo.binance.com 에서 발급한 데모 키만 받습니다')
-    db = Path(env.get('FUT_DB_FILE', '').strip() or (APP_DIR / cfg.FUT_DB_FILE))
+    db = Path(env.get('FUT_DB_FILE', '').strip()
+              or (APP_DIR / (cfg.FUT_PAPER_DB_FILE if mode == 'paper' else cfg.FUT_DB_FILE)))
     return Settings(mode=mode, base_url=base_url, api_key=key, api_secret=secret,
                     tg_token=env.get('TG_TOKEN', '').strip(), tg_chat_id=env.get('TG_CHAT_ID', '').strip(),
                     db_file=db, observe_equity=float(env.get('FUT_OBSERVE_EQUITY', '1000') or 1000),
-                    key_source=key_source)
+                    key_source=key_source, paper_equity=float(env.get('FUT_PAPER_EQUITY', '1000') or 1000))
 
 
 # ══════════════════════════════════════════════════════════════
@@ -281,7 +291,7 @@ class FuturesBot:
         self.store = store
         self.notify = notify
         self.mode = mode
-        self.trading = mode in ('testnet', 'live')
+        self.trading = mode in TRADING_MODES
         self.clock = clock
         self.observe_equity = observe_equity
         self._btc_d1: list[Bar] = []
@@ -586,7 +596,7 @@ class FuturesBot:
                     continue
                 paper = 0 if self.trading else len(report['entries'])   # observe: 가상 진입도 자리를 차지한다
                 if len(positions) + len(entries) + paper >= cfg.FUT_MAX_POSITIONS:
-                    report['skipped'].append((s, st, '동시 보유 6개 가득'))
+                    report['skipped'].append((s, st, f'동시 보유 {cfg.FUT_MAX_POSITIONS}개 가득'))
                     continue
                 res = self.open_entry(s, sig, regime, eq, dds, marks.get(s, (0.0, 0.0)))
                 if res.get('ok'):
@@ -1147,7 +1157,8 @@ def check_report(bot: FuturesBot) -> list[str]:
     lines.append(f'장세: {regime} (BTC {r.px:,.0f}, EMA200 {r.ema:,.0f}, ADX {r.adx:.1f}, 4H ADX {a4:.1f}) '
                  f'→ 켤 전략 {", ".join(core.strategies_for(regime)) or "없음"}')
     eq = bot.equity()
-    lines.append(f'선물 지갑 자산: ${eq:,.2f}' + (' (observe 가정값)' if not bot.trading else ''))
+    note = ' (observe 가정값)' if not bot.trading else (' (모의 — 실제 돈 아님)' if bot.mode == 'paper' else '')
+    lines.append(f'선물 지갑 자산: ${eq:,.2f}' + note)
     marks = bot.marks()
     need = {s: min_equity_for(bot, s, marks[s][0]) for s in cfg.FUT_UNIVERSE if marks.get(s, (0.0, 0.0))[0] > 0}
     blocked = blocked_symbols(bot, eq, marks)
@@ -1176,12 +1187,17 @@ def check_report(bot: FuturesBot) -> list[str]:
         lines.append(f'열린 포지션: {bot.exchange_positions() or "없음"}')
         lines.append(f'봇 기록 포지션: {list(bot.store.positions()) or "없음"} | 대기 진입: {list(bot.store.entries()) or "없음"}')
     lines.append(f'낙폭 정지: {"예 (--resume 필요)" if bot.store.get_state("dd_halt", "0") == "1" else "아니오"}')
+    if bot.trading:
+        tr = bot.store.trades()
+        lines.append(f'거래 기록({bot.mode}): {len(tr)}건 | 순손익 ${sum(t["net"] or 0 for t in tr):+,.2f} | '
+                     f'누적 {sum(t["net_r"] or 0 for t in tr):+.1f}R | 승 {sum(1 for t in tr if (t["net"] or 0) > 0)}건')
     return lines
 
 
-def _setup_logging() -> None:  # pragma: no cover
+def _setup_logging(mode: str = '') -> None:  # pragma: no cover
     (APP_DIR / cfg.FUT_LOG_DIR).mkdir(parents=True, exist_ok=True)
-    fh = RotatingFileHandler(APP_DIR / cfg.FUT_LOG_DIR / 'atlas_fut.log', maxBytes=20 * 1024 * 1024,
+    name = 'atlas_fut_paper.log' if mode == 'paper' else 'atlas_fut.log'   # 모의 매매는 다른 봇과 같이 돌 수 있다
+    fh = RotatingFileHandler(APP_DIR / cfg.FUT_LOG_DIR / name, maxBytes=20 * 1024 * 1024,
                              backupCount=5, encoding='utf-8')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s',
                         handlers=[fh, logging.StreamHandler(sys.stdout)])
@@ -1193,15 +1209,19 @@ def main(argv: Optional[list[str]] = None) -> None:  # pragma: no cover - CLI
     ap.add_argument('--once', action='store_true', help='지금 시점으로 일봉 판정 1회')
     ap.add_argument('--resume', action='store_true', help='낙폭 20% 정지 해제')
     a = ap.parse_args(argv)
-    _setup_logging()
     st = load_settings()
-    kill = Path(cfg.FUT_KILL_SWITCH)
+    _setup_logging(st.mode)
+    kill = Path(cfg.FUT_PAPER_KILL_SWITCH if st.mode == 'paper' else cfg.FUT_KILL_SWITCH)
     if kill.exists() and not (a.check or a.resume):
         log.warning(f'킬스위치({kill}) 있음 — 기동 중단')
         return
-    ex = FuturesREST(st.base_url, st.api_key, st.api_secret)
     store = Store(st.db_file)
-    notify = TelegramNotifier(st.tg_token, st.tg_chat_id, prefix=f'[선물·{st.mode}] ')
+    ex: Any
+    if st.mode == 'paper':
+        ex = PaperExchange(FuturesREST(st.base_url), store, st.paper_equity)
+    else:
+        ex = FuturesREST(st.base_url, st.api_key, st.api_secret)
+    notify = TelegramNotifier(st.tg_token, st.tg_chat_id, prefix=f'[선물·{"모의" if st.mode == "paper" else st.mode}] ')
     bot = FuturesBot(ex, store, notify, mode=st.mode, observe_equity=st.observe_equity)
     if a.resume:
         store.set_state('dd_halt', '0')
