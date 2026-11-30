@@ -146,6 +146,8 @@ class FakeEx:
         self._fill(o, px if px is not None else float(o['price']), float(o['origQty']))
 
     def query_order(self, symbol, order_id=None, client_id=None):
+        if order_id is not None and order_id not in self.orders:
+            raise BinanceAPIError(400, -2013, 'Order does not exist.', '/fapi/v1/order')
         if order_id is None:
             for o in self.orders.values():
                 if o['clientOrderId'] == client_id:
@@ -367,8 +369,9 @@ def test_missing_protection_is_replaced():
 
 
 def _settle(bot, eq):
-    """같은 자산이 두 번 연속 보이면 판정한다 (급변 직후 한 번은 이체 반영을 기다린다)."""
+    """급변이면 이체 기록을 기다리는 시간(FUT_TRANSFER_WAIT_SEC)이 지난 뒤 판정한다."""
     bot.update_drawdown(eq)
+    bot.clock.ms += (cfg.FUT_TRANSFER_WAIT_SEC + 1) * 1000
     return bot.update_drawdown(eq)
 
 
@@ -380,8 +383,10 @@ def _poll(bot, clock, sec=30):
 def test_drawdown_halts_new_entries_until_resume():
     bot, ex, _, msgs, _ = _bot()
     assert _settle(bot, 10_000) == 1.0
-    assert bot.update_drawdown(8_400) == 1.0           # 30초 새 16% 급변 → 이체일 수 있어 한 번 미룬다
-    assert bot.update_drawdown(8_400) == 0.5           # 그대로면 16% 낙폭 → 위험 절반
+    assert bot.update_drawdown(8_400) == 1.0           # 30초 새 16% 급변 → 이체일 수 있어 미룬다
+    assert bot.update_drawdown(8_400) == 1.0           # 기다리는 동안은 판정하지 않는다
+    bot.clock.ms += (cfg.FUT_TRANSFER_WAIT_SEC + 1) * 1000
+    assert bot.update_drawdown(8_400) == 0.5           # 이체 기록이 끝내 없으면 실제 손실 → 16% 낙폭, 위험 절반
     assert _settle(bot, 7_900) == 0.0                  # 21% → 정지
     assert _settle(bot, 9_900) == 0.0                  # 회복해도 수동 재개 전까지 정지
     ex.equity = 7_900
@@ -533,7 +538,7 @@ def test_transfer_rebases_peak_after_first_run():
     ex.income_rows = [{'incomeType': 'TRANSFER', 'income': '500', 'asset': 'USDT', 'time': DAY0}]
     bot.rebase_peak_on_transfers()                       # 첫 실행: 기준만 잡는다
     assert float(store.get_state('peak_equity')) == 10_000
-    ex.income_rows = [{'incomeType': 'TRANSFER', 'income': '-2000', 'asset': 'USDT', 'time': DAY0 + 200_000}]
+    ex.income_rows = [{'incomeType': 'TRANSFER', 'income': '-2000', 'asset': 'USDT', 'time': bot.clock.ms + 1}]
     bot.rebase_peak_on_transfers()
     assert float(store.get_state('peak_equity')) == 8_000
     assert any('출금' in m for m in msgs)
@@ -1027,11 +1032,11 @@ def test_repeg_order_failure_keeps_entry_for_retry():
     bot.on_day_close()
     first = store.entries()['ETHUSDT']['order_id']
     real = ex.new_order
-    ex.new_order = _raise(BinanceAPIError(500, -1001, 'Internal error', '/fapi/v1/order'))
+    ex.new_order = _raise(BinanceAPIError(400, -1013, 'Filter failure: PRICE_FILTER', '/fapi/v1/order'))
     clock.ms += 30_000
     bot.poll_entries()
     e = store.entries()['ETHUSDT']
-    assert e['order_id'] == first and e['repegs'] == 1             # 다음 점검에서 다시
+    assert e['order_id'] == first and e['repegs'] == 1             # 분명한 거부 → 예전 기록으로, 다음 점검에서 다시
     ex.new_order = real
     clock.ms += 30_000
     bot.poll_entries()
@@ -1182,3 +1187,213 @@ def test_order_fill_trusts_response_price_only_when_present():
     assert bot._order_fill('X', {'orderId': 7, 'executedQty': '2'})[2] == 10.5                # 조회에도 없으면 금액 ÷ 수량
     calls.clear()
     assert bot._order_fill('X', {'orderId': 7, 'executedQty': '0'})[1:] == (Decimal('0'), 0.0) and calls == []  # 체결 없음
+
+
+# ── 2026-11-30 제미나이 교차 검토(주문 경로)에서 재현된 것 ───────────────────
+
+def test_ambiguous_error_on_entry_keeps_record_and_resolves_by_client_id():
+    """주문은 거래소에 들어갔는데 응답이 5xx/-1007 이면 선기록을 지우지 않는다.
+    예전: 기록을 지워, 들어간 GTX 주문이 나중에 체결되면 손절 없는 '모르는 포지션'이 됐다."""
+    bot, ex, store, msgs, clock = _bot()
+    _with_breakout(ex)
+    real = ex.new_order
+
+    def lands_then_times_out(symbol, side, order_type, quantity, **kw):
+        real(symbol, side, order_type, quantity, **kw)
+        raise BinanceAPIError(503, -1007, 'Timeout waiting for response from backend server.', '/fapi/v1/order')
+
+    ex.new_order = lands_then_times_out
+    rep = bot.on_day_close()
+    ex.new_order = real
+    e = store.entries()['ETHUSDT']
+    assert rep['entries'] and e['order_id'] is None and e['status'] == 'UNKNOWN'
+    (oid, _o), = ex.orders.items()
+    ex.fill(oid)
+    clock.ms += 30_000
+    bot.poll()
+    pos = store.positions()['ETHUSDT']
+    assert ex.algos[pos['sl_algo_id']]['algoStatus'] == 'NEW' and store.entries() == {}
+
+
+def test_ambiguous_error_that_did_not_land_is_cleaned_up():
+    bot, ex, store, msgs, clock = _bot()
+    _with_breakout(ex)
+    ex.new_order = _raise(BinanceAPIError(502, None, 'Bad Gateway', '/fapi/v1/order'))
+    bot.on_day_close()
+    assert store.entries()['ETHUSDT']['status'] == 'UNKNOWN'
+    clock.ms += 30_000
+    bot.poll_entries()                                     # client id 로 조회 → 없음(-2013) → 정리
+    assert store.entries() == {} and any('보내기 전에 멈춰' in m for m in msgs)
+
+
+def test_ambiguous_market_fallback_keeps_record():
+    bot, ex, store, msgs, clock = _bot()
+    _with_breakout(ex)
+    bot.on_day_close()
+    clock.ms += cfg.ENTRY_LIMIT_SEC * 1000 + 1
+    real = ex.new_order
+
+    def market_lands_then_times_out(symbol, side, order_type, quantity, **kw):
+        out = real(symbol, side, order_type, quantity, **kw)
+        if order_type == 'MARKET':
+            raise BinanceAPIError(503, -1007, 'Timeout', '/fapi/v1/order')
+        return out
+
+    ex.new_order = market_lands_then_times_out
+    bot.poll_entries()
+    ex.new_order = real
+    assert store.entries()['ETHUSDT']['status'] == 'MARKET_SENT' and 'ETHUSDT' in ex.positions
+    clock.ms += 30_000
+    bot.poll()
+    pos = store.positions()['ETHUSDT']
+    assert ex.algos[pos['sl_algo_id']]['algoStatus'] == 'NEW' and store.entries() == {}
+
+
+def test_partial_fill_then_price_beyond_stop_skips_market_top_up():
+    """지정가 일부만 체결된 뒤 4시간 사이 가격이 손절가 너머로 가면 나머지를 시장가로 쫓아 사지 않는다."""
+    bot, ex, store, msgs, clock = _bot()
+    _with_breakout(ex)
+    bot.on_day_close()
+    o = ex.orders[store.entries()['ETHUSDT']['order_id']]
+    ex._fill(o, float(o['price']), round(float(o['origQty']) / 3, 3))
+    o['status'] = 'PARTIALLY_FILLED'
+    ex.book['ETHUSDT'] = (97.97, 97.99)                     # 손절가(약 106.5) 아래
+    clock.ms += cfg.ENTRY_LIMIT_SEC * 1000 + 1
+    n_market = sum(1 for x in ex.orders.values() if x['type'] == 'MARKET')
+    bot.poll_entries()
+    assert sum(1 for x in ex.orders.values() if x['type'] == 'MARKET') == n_market
+    assert Decimal(store.positions()['ETHUSDT']['qty']) == Decimal(o['executedQty'])
+    assert any('나머지 시장가 생략' in m for m in msgs)
+
+
+def test_soft_stop_is_immediate_when_no_exchange_stop_exists():
+    """거래소 손절 주문이 없는데 손절가를 넘었으면 30초 더 기다리지 않고 바로 청산."""
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    p = store.positions()['ETHUSDT']
+    ex.algos[p['sl_algo_id']]['algoStatus'] = 'CANCELED'
+    p['sl_algo_id'] = None
+    store.put_position('ETHUSDT', p)
+    ex.new_stop_market = _raise(BinanceAPIError(400, -2021, 'Order would immediately trigger.', '/fapi/v1/algoOrder'))
+    ex.mark['ETHUSDT'] = p['sl'] - 1
+    ex.book['ETHUSDT'] = (p['sl'] - 1.01, p['sl'] - 0.99)
+    bot.poll_positions()
+    assert store.positions() == {} and store.trades()[0]['reason'] == 'SOFT_SL'
+
+
+def test_direction_flip_in_app_is_recorded_as_external_and_left_alone():
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    amt, entry = ex.positions['ETHUSDT']
+    ex.positions['ETHUSDT'] = (-amt, entry)                  # 앱에서 닫고 숏으로 다시 엶
+    bot.poll_positions()
+    assert store.positions() == {} and store.trades()[0]['reason'] == 'EXTERNAL'
+    assert ex.positions['ETHUSDT'][0] == -amt                # 사람 포지션은 건드리지 않는다
+    assert not [a for a in ex.algos.values() if a['algoStatus'] == 'NEW']
+    assert any('방향이 바뀐' in m for m in msgs)
+
+
+def test_close_uses_order_result_when_trade_history_lags():
+    """청산 주문 직후 체결 기록(userTrades)이 아직 안 보여도 손익을 0으로 남기지 않는다."""
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    real = ex.user_trades
+    ex.user_trades = lambda symbol, start_ms=None, limit=500: [f for f in real(symbol) if f['side'] == 'BUY']
+    ex.book['ETHUSDT'] = (120.0, 120.02)
+    bot.close_position('ETHUSDT', store.positions()['ETHUSDT'], 'CROSS')
+    tr = store.trades()[0]
+    assert tr['exit'] == 120.0 and tr['pnl'] > 0 and tr['net_r'] > 1
+
+
+def test_partial_take_profit_keeps_initial_size_for_risk_and_fees():
+    """익절 일부 체결로 수량이 줄어도 거래 기록의 위험(R)·진입 수수료는 처음 수량 기준."""
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    init = float(pos['qty'])
+    amt, entry = ex.positions['ETHUSDT']
+    ex.positions['ETHUSDT'] = (amt / 2, entry)
+    clock.ms += 30_000
+    bot.poll()
+    bot.close_position('ETHUSDT', store.positions()['ETHUSDT'], 'CROSS')
+    tr = store.trades()[0]
+    assert tr['qty'] == init and abs(tr['risk_usd'] - init * pos['sl_dist']) < 1e-9
+
+
+def test_deposit_record_seen_late_is_not_counted_twice():
+    """이체 기록이 여러 점검 뒤에야 보여도 입금이 고점에 두 번 더해지지 않는다(가짜 25% 낙폭 → 정지)."""
+    bot, ex, store, msgs, clock = _bot()
+    _poll(bot, clock)
+    _poll(bot, clock)
+    ex.equity = 15_000
+    for _ in range(3):                                       # 90초 동안 기록 없음
+        _poll(bot, clock)
+    ex.income_rows.append({'incomeType': 'TRANSFER', 'income': '5000', 'asset': 'USDT', 'time': clock.ms + 1})
+    _poll(bot, clock)
+    _poll(bot, clock)
+    assert float(store.get_state('peak_equity')) == 15_000
+    assert store.get_state('dd_halt', '0') == '0'
+
+
+def test_order_vanished_from_exchange_frees_the_slot():
+    bot, ex, store, msgs, clock = _bot()
+    _with_breakout(ex)
+    bot.on_day_close()
+    oid = store.entries()['ETHUSDT']['order_id']
+    del ex.orders[oid]                                       # 거래소가 오래된 미체결 주문 기록을 지움
+    bot.poll_entries()
+    assert store.entries() == {} and any('사라져 정리' in m for m in msgs)
+
+
+def test_close_leaving_dust_keeps_protection():
+    """시장가 수량 단위로 내림해 잔량이 남으면 보호주문을 지우지 않는다 (지우면 잔량이 손절 없이 남는다)."""
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    amt, entry = ex.positions['ETHUSDT']
+    ex.positions['ETHUSDT'] = (round(amt + 0.004, 3), entry)        # 시장가 단위(0.01)로는 다 못 닫는 수량
+    ex.rules = lambda sym: replace(RULES, symbol=sym, market_step=Decimal('0.01'))
+    bot.close_position('ETHUSDT', store.positions()['ETHUSDT'], 'CROSS')
+    assert 'ETHUSDT' in store.positions() and ex.algos[pos['sl_algo_id']]['algoStatus'] == 'NEW'
+    assert any('잔량' in m for m in msgs)
+
+
+def test_cusum_signal_fires_once_when_r_keeps_disappointing():
+    """운영 규칙 보조 신호: 거래당 R 이 기대보다 계속 낮으면 CUSUM 이 쌓여 한 번만 알린다."""
+    assert fm.cusum_r([1.0, 2.0]) == 0.0 and abs(fm.cusum_r([-1.0, -1.0]) - 2.1) < 1e-9
+    assert abs(fm.cusum_r([-1.0, 3.0, -1.0]) - 1.05) < 1e-9          # 크게 이기면 바닥(0)까지 내려갔다 다시 쌓인다
+    bot, ex, store, msgs, clock = _bot()
+
+    def loss(mode='testnet'):
+        store.add_trade({'symbol': 'X', 'strategy': 'S6', 'side': 1, 'entry_ts': 0, 'exit_ts': 1,
+                         'net': -6.0, 'net_r': -1.0, 'risk_usd': 6.0, 'mode': mode})
+
+    for _ in range(23):
+        loss()
+    loss('paper')                                                     # 다른 모드 기록은 섞지 않는다
+    bot._check_cusum()                                                # 23 x 1.05 = 24.15 < 25
+    assert not any('점검 신호' in m for m in msgs)
+    loss()
+    bot._check_cusum()                                                # 24 x 1.05 = 25.2 ≥ 25
+    loss()
+    bot._check_cusum()
+    assert sum('점검 신호' in m for m in msgs) == 1
+    assert any(ln.startswith('거래 기록(testnet): 25건') and 'CUSUM 26.' in ln and '/25 (넘으면 점검)' in ln for ln in fm.check_report(bot))
+
+
+def test_exit_after_more_than_a_week_is_found_across_trade_history_windows():
+    """userTrades 는 한 번에 7일 창만 준다. 10일 보유 뒤 손절이면 진입 시각부터 창 하나만 보면 청산 체결을 놓쳐
+    손익 0으로 기록된다 — 창을 나눠 모아야 한다."""
+    bot, ex, store, msgs, clock = _bot()
+    _, pos = _open_long_position(bot, ex, store)
+    every = ex.user_trades
+
+    def windowed(symbol, start_ms=None, limit=500):
+        lo = start_ms if start_ms is not None else clock.ms - 7 * DAY_MS
+        return [f for f in every(symbol) if lo <= int(f['time']) < lo + 7 * DAY_MS]
+    ex.user_trades = windowed
+    clock.ms += 10 * DAY_MS
+    stop_px = pos['sl'] - 0.5
+    ex.trigger(pos['sl_algo_id'], stop_px)
+    bot.poll_positions()
+    t = store.trades()[-1]
+    assert t['reason'] == 'SL' and abs(t['exit'] - stop_px) < 1e-9
+    assert t['pnl'] < 0 and t['net_r'] < -0.9

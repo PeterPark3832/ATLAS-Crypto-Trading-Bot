@@ -80,7 +80,7 @@ def _funding(symbol: str) -> tuple[list[int], list[float]]:
 # 실행에만 관여하고 백테스트 수치에는 영향이 없는 설정. 나머지 설정은 전부 기준값(reference)에 잠근다 —
 # 새 상수를 추가하면 둘 중 하나로 분류해야 테스트가 통과한다.
 RUNTIME_ONLY = {
-    'FUT_EQUITY_JUMP_PCT', 'ENTRY_MAX_REPEG', 'DAY_CLOSE_DELAY_SEC', 'POLL_SEC', 'ALERT_COOLDOWN_SEC',
+    'FUT_EQUITY_JUMP_PCT', 'FUT_TRANSFER_WAIT_SEC', 'FUT_CUSUM_K', 'FUT_CUSUM_H', 'ENTRY_MAX_REPEG', 'DAY_CLOSE_DELAY_SEC', 'POLL_SEC', 'ALERT_COOLDOWN_SEC',
     'FUT_LIVE_BASE_URL', 'FUT_TESTNET_BASE_URL', 'FUT_DB_FILE', 'FUT_LOG_DIR', 'FUT_KILL_SWITCH',
     'FUT_LIVE_CONFIRM_PHRASE', 'FUT_PAPER_DB_FILE', 'FUT_PAPER_KILL_SWITCH', 'PAPER_TICK_SEC',
 }
