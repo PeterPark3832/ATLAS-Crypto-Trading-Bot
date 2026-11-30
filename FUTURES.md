@@ -14,7 +14,7 @@ API 키는 현물 봇 키를 같이 쓰거나(Futures 권한 필요) 따로 줄 
 | `atlas_fut_paper.py` | 모의 거래소 — 실제 시세로 체결을 흉내 낸다 (paper 모드) |
 | `deploy/atlas-fut-paper.service` | 모의 매매 systemd 유닛 (testnet·live 봇과 같이 돌 수 있음) |
 | `deploy/atlas-fut.service` | systemd 유닛 |
-| `tests/test_fut_*.py` | 테스트 165개 — 가짜 거래소로 주문 흐름 전체, 장애 복구, 외부 검증 회귀(`test_r*`), 백테스트 스냅샷 |
+| `tests/test_fut_*.py` | 테스트 167개 — 가짜 거래소로 주문 흐름 전체, 장애 복구, 외부 검증 회귀(`test_r*`), 백테스트 스냅샷 |
 
 pandas·ccxt를 쓰지 않는다. 서버(1 vCPU / 1GB)에서 현물 봇과 메모리를 나눠 쓰고,
 2025-12-09 이후 손절 같은 조건부 주문은 `/fapi/v1/algoOrder` 로만 받기 때문이다.
