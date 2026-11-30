@@ -273,6 +273,23 @@ def _dec(x: Any) -> Optional[Decimal]:
         return None
 
 
+AMBIGUOUS_CODES = (-1000, -1001, -1006, -1007)   # 알 수 없는 오류·연결 끊김·응답 시간 초과 — 주문이 들어갔을 수도 있다
+
+
+def _ambiguous(err: BinanceAPIError) -> bool:
+    """주문이 거래소에 들어갔는지 모르는 오류인가. 이런 오류에 선기록을 지우면, 실제로는 들어간 주문이
+    체결돼 손절 없는 포지션이 생긴다. 지우지 않고 다음 점검에서 client id로 조회해 확정한다."""
+    return err.status >= 500 or err.code in AMBIGUOUS_CODES
+
+
+def cusum_r(rs: list[float], k: float = cfg.FUT_CUSUM_K) -> float:
+    """단측 CUSUM (거래당 R 이 기대보다 계속 낮으면 커진다). 운영 규칙의 보조 점검 신호."""
+    c = 0.0
+    for r in rs:
+        c = max(0.0, c + k - r)
+    return c
+
+
 def _f(x: Any, default: float = 0.0) -> float:
     try:
         return float(x)
@@ -400,9 +417,20 @@ class FuturesBot:
             return 1.0
         last = _f(self.store.get_state('last_equity', '0'))
         self.store.set_state('last_equity', f'{eq:.8f}')
-        if last <= 0 or abs(eq - last) / last >= cfg.FUT_EQUITY_JUMP_PCT:
-            log.info(f'[낙폭] 자산 변동 ${last:,.2f} → ${eq:,.2f} — 이체 반영을 기다려 다음 점검에서 판정')
+        if last <= 0:
+            return self._dd_scale_now()               # 첫 점검 — 기준만 잡는다
+        now = self.now_ms()
+        if abs(eq - last) / last >= cfg.FUT_EQUITY_JUMP_PCT:
+            self.store.set_state('jump_hold_ms', now)
+            log.info(f'[낙폭] 자산 변동 ${last:,.2f} → ${eq:,.2f} — 이체 기록을 최대 '
+                     f'{cfg.FUT_TRANSFER_WAIT_SEC // 60}분 기다렸다가 판정')
             return self._dd_scale_now()
+        hold = int(self.store.get_state('jump_hold_ms', '0') or 0)
+        if hold and now - hold < cfg.FUT_TRANSFER_WAIT_SEC * 1000:
+            # 이체 기록이 늦게 보이는 동안 고점을 올리면, 나중에 그 입금을 고점에 또 더해 가짜 낙폭이 된다
+            return self._dd_scale_now()
+        if hold:
+            self.store.set_state('jump_hold_ms', '0')
         peak = max(_f(self.store.get_state('peak_equity', '0')), eq)
         self.store.set_state('peak_equity', f'{peak:.8f}')
         dd = (peak - eq) / peak
@@ -439,6 +467,7 @@ class FuturesBot:
         if moved:
             peak = _f(self.store.get_state('peak_equity', '0'))
             self.store.set_state('peak_equity', f'{max(peak + moved, 0):.8f}')
+            self.store.set_state('jump_hold_ms', '0')     # 기다리던 이체가 확인됐다 — 다음 점검부터 정상 판정
             self.notify(f'ℹ️ 선물 지갑 {"입금" if moved > 0 else "출금"} ${abs(moved):,.2f} 반영 — 낙폭 기준 조정')
 
     def day_loss_pct(self, eq: float) -> float:
@@ -675,6 +704,12 @@ class FuturesBot:
             o = self.ex.new_order(symbol, self.SIDE_NAME[sig.side], 'LIMIT', qty, price=price,
                                   time_in_force='GTX', client_id=cid)
         except BinanceAPIError as e:
+            if _ambiguous(e):
+                log.error(f'[진입] {symbol} 주문 결과 불명 — 기록을 남기고 다음 점검에서 확인: {e}')
+                self.alert(f'ambig_{symbol}', f'⚠️ {symbol} 진입 주문 응답 불명({e.status} {e.code}) — 다음 점검에서 확인합니다')
+                info.update(status='UNKNOWN')
+                self.store.put_entry(symbol, info)
+                return info
             self.store.del_entry(symbol)
             log.warning(f'[진입] {symbol} 지정가 주문 거부: {e}')
             return {'ok': False, 'why': f'주문 거부 {e.code} {e.msg}'}
@@ -745,6 +780,10 @@ class FuturesBot:
             except BinanceAPIError as err:
                 if err.code == ORDER_NOT_FOUND and not e.get('order_id'):
                     self._entry_missing(s, e)
+                elif err.code == ORDER_NOT_FOUND and s not in self.exchange_positions():
+                    # 거래소가 기록을 지운 주문(체결 없이 끝난 주문은 며칠 뒤 사라진다) — 자리만 차지하지 않게 정리
+                    self.store.del_entry(s)
+                    self.notify(f'· {s} 진입 주문이 거래소 기록에서 사라져 정리했습니다(포지션 없음)')
                 else:
                     log.warning(f'[진입] {s} 주문 조회 실패: {err}')
                 continue
@@ -828,6 +867,12 @@ class FuturesBot:
             o = self.ex.new_order(symbol, self.SIDE_NAME[side], 'LIMIT', qty, price=price,
                                   time_in_force='GTX', client_id=cid)
         except BinanceAPIError as err:
+            if _ambiguous(err):
+                # 들어갔을 수도 있다 — 예전 기록으로 되돌리면 다음 점검에서 또 걸어 주문이 두 개가 된다
+                log.error(f'[진입] {symbol} 재주문 결과 불명 — 새 기록으로 다음 점검에서 확인: {err}')
+                e.update(status='UNKNOWN')
+                self.store.put_entry(symbol, e)
+                return
             log.warning(f'[진입] {symbol} 재주문 실패(다음 점검에서 다시): {err}')
             self.store.put_entry(symbol, {**prev, 'repegs': n})
             return
@@ -850,6 +895,15 @@ class FuturesBot:
         bt = self.ex.book_ticker(symbol)
         px = _f(bt.get('askPrice')) if side == 1 else _f(bt.get('bidPrice'))
         remaining = Decimal(e['qty']) - filled
+        if filled > 0:
+            # 일부만 산 뒤 4시간 동안 가격이 손절가 너머로 갔으면 나머지를 시장가로 쫓아 사지 않는다
+            sig = core.Signal(e['strategy'], side, float(e['sl']), float(e['rr']), float(e['ref']), 0.0)
+            why = core.entry_blocked(core.sl_distance(sig, px), px, symbol)
+            if why or self._dd_scale_now() <= 0:
+                self._entry_done(symbol, e, avg, filled, maker=True)
+                self.notify(f'· {symbol} {e["strategy"]} 일부 체결분({fmt_dec(filled)})만 보유 — '
+                            f'나머지 시장가 생략: {why or "낙폭 정지"}')
+                return
         if filled == 0:
             qty, sl_dist, why = self._resize(symbol, e, px)
             if qty is None:
@@ -873,6 +927,10 @@ class FuturesBot:
         try:
             o = self.ex.new_order(symbol, self.SIDE_NAME[side], 'MARKET', remaining, client_id=cid)
         except BinanceAPIError as err:
+            if _ambiguous(err):
+                log.error(f'[진입] {symbol} 시장가 주문 결과 불명 — 기록을 남기고 다음 점검에서 확인: {err}')
+                self.alert(f'ambig_{symbol}', f'⚠️ {symbol} 시장가 주문 응답 불명({err.status} {err.code}) — 다음 점검에서 확인합니다')
+                return                                  # MARKET_SENT 선기록이 남아 poll_entries 가 client id로 마무리
             log.error(f'[진입] {symbol} 시장가 진입 실패: {err}')
             self.notify(f'⚠️ {symbol} 시장가 진입 실패: {err.code} {err.msg}')
             if filled > 0:
@@ -898,7 +956,7 @@ class FuturesBot:
                'sl': core.stop_price(side, fill, sl_dist), 'sl_dist': sl_dist, 'rr': float(e['rr']),
                'tp': core.take_profit_price(side, fill, sl_dist, float(e['rr'])),
                'entry_ms': self.now_ms(), 'regime': e.get('regime', ''), 'maker': maker,
-               'sl_algo_id': None, 'tp_order_id': None}
+               'init_qty': fmt_dec(qty), 'sl_algo_id': None, 'tp_order_id': None}
         self.store.put_position(symbol, pos)
         self.place_protection(symbol, pos)
         self.notify(f'✅ {symbol} {pos["strategy"]} {"롱" if side == 1 else "숏"} 진입 {pos["qty"]} @ {fill:g}\n'
@@ -965,19 +1023,41 @@ class FuturesBot:
     def close_position(self, symbol: str, pos: dict, reason: str) -> None:
         side = int(pos['side'])
         held = self.exchange_positions().get(symbol)
+        hint: Optional[tuple[float, float]] = None
         if held:
             qty = round_to(abs(held[0]), self._rules(symbol).market_step)
             try:
-                self.ex.new_order(symbol, self.SIDE_NAME[-side], 'MARKET', qty, reduce_only=True,
-                                  client_id=self._cid('X', symbol))
+                o = self.ex.new_order(symbol, self.SIDE_NAME[-side], 'MARKET', qty, reduce_only=True,
+                                      client_id=self._cid('X', symbol))
+                _, q, avg = self._order_fill(symbol, o)
+                hint = (avg, float(q)) if q > 0 and avg > 0 else None
             except BinanceAPIError as err:
                 log.error(f'[청산] {symbol} 청산 주문 실패({reason}): {err}')
                 self.alert(f'close_{symbol}', f'🚨 {symbol} 청산 주문 실패({reason}): {err.code} {err.msg}')
                 return
+            left = self.exchange_positions().get(symbol)
+            if left:
+                # 잔량이 남았으면 보호주문을 지우지 않는다 — 지우면 남은 수량이 손절 없이 남는다
+                self.alert(f'close_{symbol}', f'🚨 {symbol} 청산 후 잔량 {left[0]} 남음({reason}) — 보호주문 유지, 다음 점검에서 다시')
+                return
         self._cancel_protection(symbol, pos)
-        self.finalize_closed(symbol, pos, reason)
+        self.finalize_closed(symbol, pos, reason, exit_hint=hint)
 
-    def finalize_closed(self, symbol: str, pos: dict, reason: str = '') -> None:
+    def _fills_since(self, symbol: str, start_ms: int) -> list[dict]:
+        """start_ms 이후 체결 전부. userTrades 는 한 번에 7일 창만 주므로 창을 나눠 모은다(중복 제거)."""
+        out: dict[Any, dict] = {}
+        t, now, week = start_ms, self.now_ms(), 7 * DAY_MS
+        while True:
+            for f in self.ex.user_trades(symbol, start_ms=t) or []:
+                key = f.get('id') or (f.get('time'), f.get('side'), f.get('price'), f.get('qty'))
+                out[key] = f
+            t += week
+            if t > now:
+                break
+        return sorted(out.values(), key=lambda f: int(f.get('time', 0)))
+
+    def finalize_closed(self, symbol: str, pos: dict, reason: str = '',
+                        exit_hint: Optional[tuple[float, float]] = None) -> None:
         """포지션이 사라졌을 때: 사유 판정 → 실제 체결가·수수료·펀딩비로 거래 기록."""
         side = int(pos['side'])
         if not reason:
@@ -998,30 +1078,53 @@ class FuturesBot:
         entry_ms = int(pos.get('entry_ms', 0))
         # userTrades는 한 번에 7일까지만 돌려준다(기본: 최근 7일). 보유가 더 길면 진입 체결이 빠지므로
         # 청산 체결은 최근 7일에서 찾고, 진입 수수료는 체결 방식(메이커/테이커)으로 추정한다.
-        recent = [t for t in (self.ex.user_trades(symbol) or []) if int(t.get('time', 0)) >= entry_ms]
+        recent = [t for t in self._fills_since(symbol, entry_ms) if int(t.get('time', 0)) >= entry_ms]
         exit_fills = [t for t in recent if str(t.get('side')) == self.SIDE_NAME[-side]]
+        init_qty = _f(pos.get('init_qty') or pos['qty'])     # 일부 익절로 줄기 전 수량 — 진입 수수료·위험은 이것 기준
         qty = sum(_f(t.get('qty')) for t in exit_fills)
-        exit_px = (sum(_f(t.get('price')) * _f(t.get('qty')) for t in exit_fills) / qty) if qty else _f(pos['entry'])
-        pnl = sum(_f(t.get('realizedPnl')) for t in exit_fills)
-        entry_fee = _f(pos['entry']) * _f(pos['qty']) * (cfg.FUT_MAKER_FEE if pos.get('maker') else cfg.FUT_TAKER_FEE)
-        fees = entry_fee + sum(_f(t.get('commission')) for t in exit_fills)
+        if qty:
+            exit_px = sum(_f(t.get('price')) * _f(t.get('qty')) for t in exit_fills) / qty
+            pnl = sum(_f(t.get('realizedPnl')) for t in exit_fills)
+            exit_fee = sum(_f(t.get('commission')) for t in exit_fills)
+        elif exit_hint:
+            # 방금 낸 청산 주문이 체결 기록에 아직 안 잡혔다 — 주문 결과로 계산 (0원 손익으로 남기지 않는다)
+            exit_px, hq = exit_hint
+            pnl = side * (exit_px - _f(pos['entry'])) * hq
+            exit_fee = exit_px * hq * cfg.FUT_TAKER_FEE
+            log.info(f'[기록] {symbol} 체결 기록 지연 — 청산 주문 결과({exit_px:g} × {hq:g})로 계산')
+        else:
+            exit_px, pnl, exit_fee = _f(pos['entry']), 0.0, 0.0
+            log.warning(f'[기록] {symbol} 청산 체결을 찾지 못해 손익 0으로 기록 — 거래소 기록을 직접 확인하세요')
+        entry_fee = _f(pos['entry']) * init_qty * (cfg.FUT_MAKER_FEE if pos.get('maker') else cfg.FUT_TAKER_FEE)
+        fees = entry_fee + exit_fee
         funding = 0.0
         try:
             funding = sum(_f(x.get('income')) for x in
-                          self.ex.income(income_type='FUNDING_FEE', symbol=symbol, start_ms=entry_ms) or [])
+                          self.ex.income(income_type='FUNDING_FEE', symbol=symbol, start_ms=entry_ms, limit=1000) or [])
         except BinanceAPIError as err:
             log.info(f'[기록] {symbol} 펀딩비 조회 실패: {err.code}')
-        risk = _f(pos['qty']) * _f(pos['sl_dist'])
+        risk = init_qty * _f(pos['sl_dist'])
         net = pnl - fees + funding
         self.store.add_trade({'symbol': symbol, 'strategy': pos['strategy'], 'side': side, 'entry_ts': entry_ms,
                               'exit_ts': self.now_ms(), 'entry': _f(pos['entry']), 'exit': exit_px,
-                              'qty': _f(pos['qty']), 'reason': reason, 'pnl': pnl, 'fees': fees,
+                              'qty': init_qty, 'reason': reason, 'pnl': pnl, 'fees': fees,
                               'funding': funding, 'net': net, 'net_r': net / risk if risk else 0.0,
                               'risk_usd': risk, 'regime': pos.get('regime', ''), 'mode': self.mode})
         self.store.del_position(symbol)
+        self._check_cusum()
         emoji = '✅' if net > 0 else '❌'
         self.notify(f'{emoji} {symbol} {pos["strategy"]} 청산({reason}) {_f(pos["entry"]):g} → {exit_px:g} | '
                     f'순손익 ${net:+.2f} ({net / risk if risk else 0:+.2f}R, 수수료 ${fees:.2f}, 펀딩 ${funding:+.2f})')
+
+    def _check_cusum(self) -> None:
+        """이 모드의 거래 기록으로 CUSUM 을 갱신하고, 기준을 넘으면 한 번 알린다(운영 규칙: 전략 점검)."""
+        rs = [float(t['net_r'] or 0.0) for t in self.store.trades() if t.get('mode') == self.mode]
+        c = cusum_r(rs)
+        self.store.set_state('cusum', f'{c:.4f}')
+        if c >= cfg.FUT_CUSUM_H and self.store.get_state('cusum_alerted', '0') != '1':
+            self.store.set_state('cusum_alerted', '1')
+            self.notify(f'📉 운영 규칙 점검 신호 — CUSUM {c:.1f} ≥ {cfg.FUT_CUSUM_H:g} ({len(rs)}건). '
+                        f'거래당 R 이 기대보다 계속 낮습니다. 봇은 그대로 돌고, FUTURES.md 운영 규칙대로 점검하세요.')
 
     def poll_positions(self) -> None:
         positions = self.store.positions()
@@ -1032,6 +1135,12 @@ class FuturesBot:
         for s, p in positions.items():
             if s not in held:
                 self.finalize_closed(s, p)
+                continue
+            if (held[s][0] > 0) != (int(p['side']) == 1):
+                # 앱에서 닫고 반대로 연 경우 — 봇 포지션은 끝난 것으로 보고, 새 포지션은 건드리지 않는다
+                self._cancel_protection(s, p)
+                self.finalize_closed(s, p, 'EXTERNAL')
+                self.notify(f'⚠️ {s} 방향이 바뀐 포지션 {held[s][0]} — 봇 포지션은 종료로 기록, 새 포지션은 직접 관리하세요')
                 continue
             amt = abs(held[s][0])
             if abs(amt - _f(p['qty'])) > 1e-12:
@@ -1045,7 +1154,7 @@ class FuturesBot:
             if mark and ((side == 1 and mark <= p['sl']) or (side == -1 and mark >= p['sl'])):
                 # 거래소 손절이 살아 있으면 곧 체결된다 — 한 번 더 기다리고, 두 번 연속이면 직접 청산
                 k = f'softsl_{s}'
-                if self.store.get_state(k) == '1':
+                if self.store.get_state(k) == '1' or not p.get('sl_algo_id'):   # 거래소 손절이 없으면 기다릴 이유가 없다
                     self.alert(f'softsl_{s}', f'🚨 {s} 손절가를 넘었는데 포지션이 남아 있어 시장가로 청산합니다')
                     self.store.set_state(k, '0')
                     self.close_position(s, p, 'SOFT_SL')
@@ -1189,8 +1298,10 @@ def check_report(bot: FuturesBot) -> list[str]:
     lines.append(f'낙폭 정지: {"예 (--resume 필요)" if bot.store.get_state("dd_halt", "0") == "1" else "아니오"}')
     if bot.trading:
         tr = bot.store.trades()
-        lines.append(f'거래 기록({bot.mode}): {len(tr)}건 | 순손익 ${sum(t["net"] or 0 for t in tr):+,.2f} | '
-                     f'누적 {sum(t["net_r"] or 0 for t in tr):+.1f}R | 승 {sum(1 for t in tr if (t["net"] or 0) > 0)}건')
+        mine = [t for t in tr if t.get('mode') == bot.mode]
+        lines.append(f'거래 기록({bot.mode}): {len(mine)}건 | 순손익 ${sum(t["net"] or 0 for t in mine):+,.2f} | '
+                     f'누적 {sum(t["net_r"] or 0 for t in mine):+.1f}R | 승 {sum(1 for t in mine if (t["net"] or 0) > 0)}건 | '
+                     f'CUSUM {cusum_r([float(t["net_r"] or 0) for t in mine]):.1f}/{cfg.FUT_CUSUM_H:g} (넘으면 점검)')
     return lines
 
 
