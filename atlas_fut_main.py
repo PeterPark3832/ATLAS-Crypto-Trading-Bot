@@ -13,7 +13,7 @@ ATLAS Futures — 라이브 엔진 (바이낸스 USDⓈ-M, 롱·숏)
          · 4시간 안 사지면 지정가 취소 → 조건 재확인 후 시장가
          · 익절·손절 체결 → 반대쪽 보호주문 취소, 거래 기록(실제 체결가·수수료·펀딩비)
          · 보호주문이 사라졌으면 다시 걸고, 손절가를 넘었는데 살아 있으면 시장가 청산
-         · 자산 고점 대비 낙폭 15% → 위험 절반, 20% → 신규 진입 정지(수동 재개)
+         · 자산 고점 대비 낙폭 FUT_DD_HALF → 위험 절반, FUT_DD_STOP → 신규 진입 정지(수동 재개)
 
 모드 (.env 의 FUT_MODE):
   observe  주문 없음. 매일 장세·신호·가상 수량만 기록 (API 키 불필요) ← 기본값
@@ -25,7 +25,7 @@ ATLAS Futures — 라이브 엔진 (바이낸스 USDⓈ-M, 롱·숏)
   python atlas_fut_main.py            # 상시 실행 (systemd: deploy/atlas-fut.service)
   python atlas_fut_main.py --check    # 설정·계좌·주문 가능 여부 점검만 (읽기 전용)
   python atlas_fut_main.py --once     # 지금 시점으로 일봉 판정 1회 (observe 모드 확인용)
-  python atlas_fut_main.py --resume   # 낙폭 20% 정지 해제
+  python atlas_fut_main.py --resume   # 낙폭 정지(FUT_DD_STOP) 해제
 """
 
 from __future__ import annotations
@@ -605,7 +605,7 @@ class FuturesBot:
             # 늦게 켜졌다. 추세 이탈 청산은 위에서 이미 했고, 지정가 창(마감 후 4시간)이 지난 신호는 쓰지 않는다
             blocked = f'마감 {since_close / 3_600_000:.1f}시간 뒤 판정 — 지정가 창이 지나 신규 진입 생략(청산만)'
         elif dds <= 0:
-            blocked = '낙폭 20% 정지 상태'
+            blocked = f'낙폭 {cfg.FUT_DD_STOP * 100:.0f}% 정지 상태'
         elif day_loss <= cfg.FUT_DAILY_LOSS_LIMIT:
             blocked = f'직전 24시간 손실 {day_loss * 100:.1f}% — 일일 손실 한도'
         report['blocked'] = blocked
@@ -1276,7 +1276,7 @@ def check_report(bot: FuturesBot) -> list[str]:
                  + (', '.join(f'{s}(자산 ${need[s]:,.0f} 필요)' if s in need else f'{s}(시세 없음)' for s in blocked)
                     or '없음'))
     if later:
-        lines.append(f'   낙폭 15%(위험 절반)가 되면 더 빠지는 종목: {", ".join(later)}')
+        lines.append(f'   낙폭 {cfg.FUT_DD_HALF * 100:.0f}%(위험 절반)가 되면 더 빠지는 종목: {", ".join(later)}')
     missing = [s for s in cfg.FUT_UNIVERSE if s not in need]
     if not need:
         lines.append('전 종목이 열리는 자산: 알 수 없음 (시세를 받지 못함)')
@@ -1285,10 +1285,10 @@ def check_report(bot: FuturesBot) -> list[str]:
         top = max(need, key=lambda s: need[s])
         lines.append(f'전 종목이 열리는 자산: 알 수 없음 (시세 없는 {len(missing)}종목: {", ".join(missing)}) — '
                      f'시세 있는 {len(need)}종목 기준 ${need[top]:,.0f} '
-                     f'(낙폭 15% 상태 ${min_equity_for(bot, top, marks[top][0], dds=0.5):,.0f})')
+                     f'(낙폭 {cfg.FUT_DD_HALF * 100:.0f}% 상태 ${min_equity_for(bot, top, marks[top][0], dds=0.5):,.0f})')
     else:
         top = max(need, key=lambda s: need[s])
-        lines.append(f'전 종목이 열리는 자산: ${need[top]:,.0f} (낙폭 15% 상태 '
+        lines.append(f'전 종목이 열리는 자산: ${need[top]:,.0f} (낙폭 {cfg.FUT_DD_HALF * 100:.0f}% 상태 '
                      f'${min_equity_for(bot, top, marks[top][0], dds=0.5):,.0f}) — 가장 비싼 {top}, 그 가격에 비례')
     if bot.trading:
         lines.append(f'포지션 모드: {"헤지(바꿔야 함)" if bot.ex.get_position_mode() else "단방향 OK"} | '
@@ -1318,7 +1318,7 @@ def main(argv: Optional[list[str]] = None) -> None:  # pragma: no cover - CLI
     ap = argparse.ArgumentParser(description='ATLAS 선물 봇')
     ap.add_argument('--check', action='store_true', help='설정·계좌 점검만 (주문 없음)')
     ap.add_argument('--once', action='store_true', help='지금 시점으로 일봉 판정 1회')
-    ap.add_argument('--resume', action='store_true', help='낙폭 20% 정지 해제')
+    ap.add_argument('--resume', action='store_true', help='낙폭 정지(FUT_DD_STOP) 해제')
     a = ap.parse_args(argv)
     st = load_settings()
     _setup_logging(st.mode)

@@ -493,7 +493,7 @@ def trailing_day_loss(exits: Iterable[tuple[int, float]], now_ms: int, equity: f
 
 
 def dd_scale(drawdown: float) -> float:
-    """낙폭 규칙: 15% → 위험 절반, 20% → 신규 진입 중단(0)."""
+    """낙폭 규칙: FUT_DD_HALF 이상 → 위험 절반, FUT_DD_STOP 이상 → 신규 진입 중단(0)."""
     if drawdown >= cfg.FUT_DD_STOP:
         return 0.0
     if drawdown >= cfg.FUT_DD_HALF:

@@ -157,9 +157,11 @@ def test_position_qty_risk_and_cap():
 
 
 def test_dd_scale_thresholds():
-    assert core.dd_scale(0.10) == 1.0
-    assert core.dd_scale(0.15) == 0.5
-    assert core.dd_scale(0.2) == 0.0
+    # 위험 1.5%용 (2026-12-11). 0.6% 시절은 15% / 20%. 닿으면(이상) 적용한다
+    assert core.dd_scale(0.24) == 1.0
+    assert core.dd_scale(0.25) == 0.5
+    assert core.dd_scale(0.349) == 0.5
+    assert core.dd_scale(0.35) == 0.0
 
 
 def test_entry_prices_and_brackets():
@@ -191,6 +193,20 @@ def test_config_invariants():
     assert set(cfg.FUT_STRATEGIES) == {s for v in cfg.REGIME_ROUTE.values() for s in v}
     assert cfg.slip_for('BTCUSDT') < cfg.slip_for('SOLUSDT') < cfg.slip_for('AAVEUSDT')
     assert cfg.notional_cap_frac(0.005) == 0.125
+
+
+def test_risk_coupled_settings_move_together():
+    """거래당 위험에 묶인 설정이 따로 놀지 않게 한다 (2026-12-11, 0.6% → 1.5%).
+    위험을 키우자는 제안(3%, 20배)이 일일 손실 한도·이체 감지·낙폭 규칙을 0.6% 기준 그대로 두고 있었다."""
+    max_notional = cfg.FUT_MAX_POSITIONS * cfg.notional_cap_frac()          # 명목가 상한까지 꽉 찬 동시 보유
+    # 그래도 격리 증거금이 자산 안에 들어간다 (모자라면 거래소가 진입을 거부한다)
+    assert max_notional / cfg.FUT_LEVERAGE < 1.0
+    # 한꺼번에 다 손절돼도(동시 보유 × 위험) 일일 손실 한도엔 여유가 있다 — 한도는 이상 상황용 차단기다
+    assert abs(cfg.FUT_DAILY_LOSS_LIMIT) >= 1.5 * cfg.FUT_MAX_POSITIONS * cfg.FUT_RISK_PCT
+    # 30초 사이 자산 급변(이체 의심)에 손익만으로 닿으려면 명목가가 꽉 찬 상태에서도 시장이 일제히 5% 넘게 움직여야 한다
+    assert cfg.FUT_EQUITY_JUMP_PCT / max_notional >= 0.05
+    # 낙폭 규칙은 위험 절반이 먼저, 정지가 나중. 정지선은 한꺼번에 손절되는 날 몇 번으로는 닿지 않는다
+    assert cfg.FUT_MAX_POSITIONS * cfg.FUT_RISK_PCT < cfg.FUT_DD_HALF < cfg.FUT_DD_STOP < 1.0
 
 
 def test_r4_drawdown_half_survives_notional_cap():
