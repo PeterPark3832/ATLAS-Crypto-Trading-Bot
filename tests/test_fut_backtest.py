@@ -61,6 +61,25 @@ def _breakout_path(after):
     return closes, vols
 
 
+def test_isolated_liquidation_inside_a_bar_comes_before_a_farther_stop():
+    """격리 마진에서 레버리지를 높여 청산가가 손절가보다 가까워지면(20배 → 진입가 −4.5%), 4시간봉 하나가
+    시가에서 손절가까지 꿰뚫을 때 청산이 먼저다. 예전엔 청산을 봉 시가에서만 봐서 이 거래가 −10% 손절로
+    기록됐고, '위험 3% · 20배' 표(MDD 29%)가 실제(손절 그대로 41%)보다 좋게 나온 원인이 됐다 (2026-12-11)."""
+    flat = [100 + (2.0 if i % 2 else -2.0) for i in range(65)]          # 변동이 커서 손절폭이 10% 안팎
+    closes, vols = flat + [112.0] * 9, [1000.0] * 65 + [6000.0] + [1000.0] * 8
+    n = len(closes)
+    now = T0 + n * DAY_MS
+    crash = T0 + 68 * DAY_MS + 2 * H4_MS                                 # 시가·종가 112, 저가만 −15%
+    eth = [Bar(b.ts, b.o, b.h, 112.0 * 0.85, b.c, b.v) if b.ts == crash else b for b in _h4_series(closes, vols)]
+    data = {'BTCUSDT': bt.build_symbol(_h4_series([100.0] * n), [], [], now),
+            'ETHUSDT': bt.build_symbol(eth, [], [], now)}
+    liq_dist = 1 / 20 - cfg.FUT_MMR
+    (at3,) = _run(data, lev=3).trades                    # 설정값: 청산 거리 32% > 손절폭 → 손절
+    assert at3.reason == 'SL' and 1 - at3.exit_px / at3.entry > liq_dist + 0.03
+    (at20,) = _run(data, lev=20).trades                  # 20배: 손절가에 닿기 전에 청산가
+    assert at20.reason == 'LIQ' and abs(at20.exit_px / at20.entry - (1 - liq_dist)) < 1e-9
+
+
 def test_long_breakout_enters_next_day_and_takes_profit():
     closes, vols = _breakout_path([111.0, 125.0, 140.0, 150.0])
     r = _run(_universe(closes, vols))
@@ -196,10 +215,13 @@ def test_bar_touching_limit_or_stop_exactly_counts_short_side():
     assert t.reason == 'SL' and t.exit_ts == hit.ts
 
 
-def test_drawdown_halt_does_not_resume_when_open_positions_recover():
-    """낙폭 20% 정지 뒤 보유 포지션이 회복해 낙폭이 20% 아래로 돌아와도 새로 사지 않는다 — 라이브와 같다
+def test_drawdown_halt_does_not_resume_when_open_positions_recover(monkeypatch):
+    """낙폭 정지 뒤 보유 포지션이 회복해 낙폭이 정지선 아래로 돌아와도 새로 사지 않는다 — 라이브와 같다
     (라이브는 사람이 점검 후 --resume). 예전 백테스트는 여기서 저절로 다시 들어갔다.
-    위험 25%로 일부러: ETH 손절(낙폭 약 24%) → 정지, SOL 익절(낙폭 회복) → XRP 돌파 신호는 무시돼야 한다."""
+    위험 25%로 일부러: ETH 손절(낙폭 약 24%) → 정지, SOL 익절(낙폭 회복) → XRP 돌파 신호는 무시돼야 한다.
+    시나리오가 정지선 20%에 맞춰 짜여 있어 그 값으로 고정한다(정지가 풀리지 않는 동작을 보는 시험이지 기준값 시험이 아니다)."""
+    monkeypatch.setattr(cfg, 'FUT_DD_HALF', 0.15)
+    monkeypatch.setattr(cfg, 'FUT_DD_STOP', 0.20)
     flat = [100 + (0.5 if i % 2 else -0.5) for i in range(65)]
     eth = flat + [112.0, 100.0] + [100.0] * 5            # 66일차 손절
     sol = flat + [112.0, 112.5, 130.0] + [130.0] * 4     # 67일차 익절 (손익비 2.5 → 익절가 약 126)

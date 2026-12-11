@@ -9,7 +9,7 @@ ATLAS 선물 — 백테스트 특성화(characterization) 테스트
 OS마다 마지막 자리가 달라질 수 있다). BTC가 오르내리게 해서 장세 판정, S6 롱·SX 숏,
 손절·익절·추세 이탈, 지정가·시장가 전환, 펀딩비 정산을 모두 한 번 이상 지나가게 한다.
 
-실제 데이터 수치(FUTURES.md 의 연 9.7% / MDD 11.7%)는 데이터가 저장소에 없어서(data/ 무시)
+실제 데이터 수치(FUTURES.md 의 연 24.3% / MDD 21.9%, 위험 1.5%)는 데이터가 저장소에 없어서(data/ 무시)
 CI에서 돌지 않는다. 그 재현은 맨 아래 test_real_data_reference 가 맡는다:
   ATLAS_FUT_DATA_DIR=data/futures pytest tests/test_fut_backtest_characterization.py -k reference
 
@@ -159,12 +159,12 @@ class TestCharacterization:
 
 
 def test_drawdown_halt_is_sticky_like_live():
-    """낙폭 20% 정지는 라이브처럼 한 번 걸리면 풀리지 않는다(라이브는 사람이 --resume 해야 재개).
-    예전 백테스트는 보유 포지션이 회복해 낙폭이 20% 아래로 돌아오면 저절로 다시 진입했고, 정지 자체가
-    '수량 > 0' 비교 하나로만 구현돼 있었는데 어떤 테스트도 낙폭 20%까지 가지 않았다(2026-11-17 재검증).
-    위험을 10%로 올려 일부러 넘긴다."""
-    r = bt.simulate(_universe(), bt.BTConfig(start_ms=START, risk=0.10))
-    assert r.max_dd >= 0.20 and r.halted_at is not None
+    """낙폭 정지(FUT_DD_STOP)는 라이브처럼 한 번 걸리면 풀리지 않는다(라이브는 사람이 --resume 해야 재개).
+    예전 백테스트는 보유 포지션이 회복해 낙폭이 정지선 아래로 돌아오면 저절로 다시 진입했고, 정지 자체가
+    '수량 > 0' 비교 하나로만 구현돼 있었는데 어떤 테스트도 정지선까지 가지 않았다(2026-11-17 재검증).
+    위험을 크게 올려 일부러 넘긴다."""
+    r = bt.simulate(_universe(), bt.BTConfig(start_ms=START, risk=0.25))
+    assert r.max_dd >= cfg.FUT_DD_STOP and r.halted_at is not None
     assert all(t.risk_usd > 0 for t in r.trades)                  # 수량 0 거래가 끼지 않는다
     assert all(t.entry_ts <= r.halted_at for t in r.trades)       # 정지 뒤 새로 산 거래가 없다
     assert bt.summarize(r)['halted_at'] == r.halted_at

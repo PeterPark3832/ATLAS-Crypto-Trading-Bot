@@ -127,7 +127,8 @@ def test_full_long_trade_stops_out_at_about_one_r():
     tr = store.trades()[0]
     assert tr['reason'] == 'SL' and -1.25 < tr['net_r'] < -0.95
     delta = float(ex.account()['totalWalletBalance']) - w0            # 진입 수수료는 w0 전에 이미 빠짐
-    assert delta < 0 and abs(delta - tr['pnl']) < 1.0                  # 실현손익 - 청산 수수료
+    close_fee_max = 1.5 * float(pos['qty']) * trig * cfg.FUT_TAKER_FEE  # 청산 수수료(명목가 × 테이커) — 위험 크기에 비례
+    assert delta < 0 and abs(delta - tr['pnl']) < close_fee_max        # 실현손익 - 청산 수수료
     assert any('청산(SL)' in m for m in msgs)
 
 

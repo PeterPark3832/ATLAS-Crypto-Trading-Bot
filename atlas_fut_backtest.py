@@ -16,7 +16,7 @@ ATLAS Futures — 포트폴리오 백테스트
 
 실행:
   python atlas_fut_backtest.py --data-dir data/futures --fetch     # 데이터 받기 + 실행
-  python atlas_fut_backtest.py --data-dir data/futures --risk 0.006
+  python atlas_fut_backtest.py --data-dir data/futures --risk 0.006   # 위험만 바꿔 비교 (기본: 설정값)
 """
 
 from __future__ import annotations
@@ -185,7 +185,7 @@ class BTConfig:
     through: float = cfg.LIMIT_THROUGH
     entry: str = 'hybrid'                  # 'market' | 'limit' | 'hybrid'
     limit_bars: int = cfg.ENTRY_LIMIT_SEC // (H4_MS // 1000)
-    dd_rule: str = 'live'                  # 'live'(15%→½, 20%→정지 — 라이브처럼 다시 풀리지 않음) | 'none'
+    dd_rule: str = 'live'                  # 'live'(FUT_DD_HALF→½, FUT_DD_STOP→정지 — 라이브처럼 다시 풀리지 않음) | 'none'
     daily_loss: float = cfg.FUT_DAILY_LOSS_LIMIT
     lev: float = cfg.FUT_LEVERAGE
     mmr: float = cfg.FUT_MMR
@@ -238,7 +238,7 @@ class BTResult:
     final: float
     costs: dict[str, float]
     orders: dict[str, int]
-    halted_at: Optional[int] = None        # 낙폭 20% 정지가 걸린 봉 (없으면 None)
+    halted_at: Optional[int] = None        # 낙폭 정지(FUT_DD_STOP)가 걸린 봉 (없으면 None)
 
 
 def simulate(data: dict[str, SymbolData], c: BTConfig) -> BTResult:
@@ -305,7 +305,7 @@ def simulate(data: dict[str, SymbolData], c: BTConfig) -> BTResult:
         pending_exit.pop(s, None)
 
     def make_intent(s: str, sig: core.Signal, t: int, regime: str, ref_px: float) -> Optional[dict]:
-        if dds <= 0:                       # 낙폭 20% 정지 — 수량 0 비교에 기대지 않고 명시적으로 막는다
+        if dds <= 0:                       # 낙폭 정지 — 수량 0 비교에 기대지 않고 명시적으로 막는다
             return None
         sl_dist = core.sl_distance(sig, ref_px)
         if core.entry_blocked(sl_dist, ref_px, s, c.taker, cfg.slip_for(s) * c.slip_mult):
@@ -423,6 +423,13 @@ def simulate(data: dict[str, SymbolData], c: BTConfig) -> BTResult:
                 costs['liq'] += 1
                 close(s, t, liq, 'LIQ', False)
                 continue
+            # 격리 마진에서 청산가가 손절가보다 가까우면(레버리지가 높으면) 봉 안에서 청산가에 먼저 닿는다.
+            # 예전엔 시가만 봐서 20배 시험(청산 거리 4.5%)에서 청산이 '손실 작은 이른 손절'처럼 처리됐고,
+            # 위험을 키운 표가 실제보다 좋게 나왔다 (2026-12-11). 설정값(3배, 청산 거리 32% > 손절 상한 20%)에선 걸리지 않는다
+            if (liq > p.sl and b.l <= liq) if lg else (liq < p.sl and b.h >= liq):
+                costs['liq'] += 1
+                close(s, t, liq, 'LIQ', False)
+                continue
             if (b.o <= p.sl) if lg else (b.o >= p.sl):
                 f = b.o * (1 - p.side * sslip)
                 close(s, t, f, 'SL', False, abs(b.o - f) * p.qty)
@@ -446,7 +453,7 @@ def simulate(data: dict[str, SymbolData], c: BTConfig) -> BTResult:
             max_dd = dd
         if c.dd_rule == 'live':
             # 라이브와 같이 한 번 걸리면 풀리지 않는다(라이브는 사람이 --resume 해야 재개). 예전엔 보유 포지션이
-            # 회복해 낙폭이 20% 아래로 돌아오면 저절로 다시 들어갔다.
+            # 회복해 낙폭이 정지선 아래로 돌아오면 저절로 다시 들어갔다.
             if halted_at is None and trading and core.dd_scale(dd) <= 0:
                 halted_at = t
             dds = 0.0 if halted_at is not None else core.dd_scale(dd)
@@ -547,7 +554,7 @@ def print_summary(s: dict, label: str = '') -> None:  # pragma: no cover - 출�
     print('전략·장세별: ' + ', '.join(f'{k} n{n} PF{pf:.2f}' for k, (n, pf, _) in sorted(s['by'].items())))
     if s.get('halted_at'):
         when = datetime.fromtimestamp(s['halted_at'] / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M')
-        print(f'⚠️ 낙폭 20% 정지: {when} UTC 부터 신규 진입 없음 (라이브는 점검 후 --resume)')
+        print(f'⚠️ 낙폭 {cfg.FUT_DD_STOP * 100:.0f}% 정지: {when} UTC 부터 신규 진입 없음 (라이브는 점검 후 --resume)')
 
 
 def main(argv: Optional[list[str]] = None) -> None:  # pragma: no cover - CLI

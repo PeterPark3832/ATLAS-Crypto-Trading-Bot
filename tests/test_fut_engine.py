@@ -10,6 +10,9 @@ from atlas_fut_core import DAY_MS
 from atlas_fut_exchange import BinanceAPIError, SymbolRules
 
 DAY0 = 1767225600000                     # 2026-01-01 00:00 UTC (테스트 기준일)
+# 최소 주문 시험의 자산 금액은 위험 0.6% 기준으로 짰다. 주문 크기(명목가 = 자산 × 위험 ÷ 손절폭)는 자산 × 위험으로만
+# 정해지므로, 지금 위험에 맞춰 자산을 같은 비율로 줄이면 명목가·수량·문구($60, $65, $18.2 …)가 그대로 나온다
+K = 0.006 / cfg.FUT_RISK_PCT
 RULES = SymbolRules('X', Decimal('0.01'), Decimal('0.001'), Decimal('0.001'), Decimal('5'),
                     Decimal('0.001'), Decimal('0.001'))
 
@@ -253,7 +256,7 @@ def test_day_close_places_maker_limit_entry():
     assert o['type'] == 'LIMIT' and o['timeInForce'] == 'GTX' and o['status'] == 'NEW'
     assert Decimal(o['price']) <= Decimal('111.99')                   # 매수 호가 이하 → 메이커
     risk = float(e['qty']) * e['sl_dist']
-    assert abs(risk - 10_000 * cfg.FUT_RISK_PCT) < 1.0                # 위험 = 자산 0.5%
+    assert abs(risk - 10_000 * cfg.FUT_RISK_PCT) < 1.0                # 위험 = 자산 × FUT_RISK_PCT
     assert 'ETHUSDT' in msgs[-1] and store.get_state('last_day_processed') == str(DAY0)
 
 
@@ -382,14 +385,17 @@ def _poll(bot, clock, sec=30):
 
 def test_drawdown_halts_new_entries_until_resume():
     bot, ex, _, msgs, _ = _bot()
+    half = round(10_000 * (1 - cfg.FUT_DD_HALF - 0.01))     # 위험 절반 기준을 1%p 넘긴 자산
+    stop = round(10_000 * (1 - cfg.FUT_DD_STOP - 0.01))     # 정지 기준을 1%p 넘긴 자산
+    assert 1 - half / 10_000 >= cfg.FUT_EQUITY_JUMP_PCT     # 한 번에 떨어지면 이체 의심 경로도 지난다
     assert _settle(bot, 10_000) == 1.0
-    assert bot.update_drawdown(8_400) == 1.0           # 30초 새 16% 급변 → 이체일 수 있어 미룬다
-    assert bot.update_drawdown(8_400) == 1.0           # 기다리는 동안은 판정하지 않는다
+    assert bot.update_drawdown(half) == 1.0            # 30초 새 급변 → 이체일 수 있어 미룬다
+    assert bot.update_drawdown(half) == 1.0            # 기다리는 동안은 판정하지 않는다
     bot.clock.ms += (cfg.FUT_TRANSFER_WAIT_SEC + 1) * 1000
-    assert bot.update_drawdown(8_400) == 0.5           # 이체 기록이 끝내 없으면 실제 손실 → 16% 낙폭, 위험 절반
-    assert _settle(bot, 7_900) == 0.0                  # 21% → 정지
+    assert bot.update_drawdown(half) == 0.5            # 이체 기록이 끝내 없으면 실제 손실 → 위험 절반
+    assert _settle(bot, stop) == 0.0                   # 정지
     assert _settle(bot, 9_900) == 0.0                  # 회복해도 수동 재개 전까지 정지
-    ex.equity = 7_900
+    ex.equity = stop
     _with_breakout(ex)
     rep = bot.on_day_close()
     assert rep['entries'] == [] and any('낙폭' in why for _, _, why in rep['skipped'])
@@ -424,7 +430,7 @@ def test_observe_mode_never_orders():
 
 def test_min_notional_skips_tiny_orders():
     bot, ex, _, _, _ = _bot()
-    ex.equity = 30.0
+    ex.equity = 30.0 * K
     _with_breakout(ex)
     rep = bot.on_day_close()
     assert rep['entries'] == [] and any('최소 주문' in why for _, _, why in rep['skipped'])
@@ -581,24 +587,27 @@ def test_env_file_parser_handles_comments():
 
 def test_check_report_lists_regime_and_small_symbols():
     bot, ex, _, _, _ = _bot()
-    ex.equity = 500.0
+    ex.equity = 500.0 * K
     ex.rules = lambda s: replace(RULES, symbol=s, min_notional=Decimal('50') if s == 'BTCUSDT' else Decimal('5'))
     ex.mark.update(dict.fromkeys(cfg.FUT_UNIVERSE, 100.0))
     ex.mark['BTCUSDT'] = 65_000.0
     del ex.mark['AAVEUSDT']                                  # 시세가 빠진 종목이 있어도 0으로 나누지 않는다
     lines = fm.check_report(bot)
     assert any('장세' in ln for ln in lines)
+    need = fm.min_equity_for(bot, 'BTCUSDT', 65_000.0)      # 0.001개 × 시세 × (손절폭 10% ÷ 위험): 0.6% $1,08x, 1.5% $43x
+    assert abs(need / (0.001 * 65_000 * fm.CHECK_SL_PCT / cfg.FUT_RISK_PCT) - 1) < 0.005
+    need_s = f'${need:,.0f}'
     small = next(ln for ln in lines if '낼 수 없는 종목' in ln)
-    assert 'BTCUSDT(자산 $1,08' in small and 'ETHUSDT' not in small and 'AAVEUSDT(시세 없음)' in small
-    # 시세가 빠진 종목이 있으면 '전 종목' 값을 단정하지 않는다 (빠진 게 BTC·ETH면 $1,300이 $400처럼 보인다)
+    assert f'BTCUSDT(자산 {need_s} 필요)' in small and 'ETHUSDT' not in small and 'AAVEUSDT(시세 없음)' in small
+    # 시세가 빠진 종목이 있으면 '전 종목' 값을 단정하지 않는다 (빠진 게 BTC·ETH면 BTC 기준값이 작은 알트 값처럼 보인다)
     full = next(ln for ln in lines if ln.startswith('전 종목이 열리는 자산'))
-    assert '알 수 없음' in full and 'AAVEUSDT' in full and '19종목 기준 $1,08' in full
+    assert '알 수 없음' in full and 'AAVEUSDT' in full and f'19종목 기준 {need_s}' in full
     ex.mark['AAVEUSDT'] = 100.0
     full = next(ln for ln in fm.check_report(bot) if ln.startswith('전 종목이 열리는 자산'))
-    assert full.startswith('전 종목이 열리는 자산: $1,08') and 'BTCUSDT' in full
+    assert full.startswith(f'전 종목이 열리는 자산: {need_s}') and 'BTCUSDT' in full
     del ex.mark['BTCUSDT']
     full = next(ln for ln in fm.check_report(bot) if ln.startswith('전 종목이 열리는 자산'))
-    assert '알 수 없음' in full and 'BTCUSDT' in full and '$1,08' not in full
+    assert '알 수 없음' in full and 'BTCUSDT' in full and need_s not in full
     ex.mark.clear()
     assert any(ln == '전 종목이 열리는 자산: 알 수 없음 (시세를 받지 못함)' for ln in fm.check_report(bot))
 
@@ -615,20 +624,21 @@ def test_check_uses_the_real_order_sizing_path():
     ex.rules = lambda s: real.get(s, replace(RULES, symbol=s))
     ex.mark.update({'BTCUSDT': 65_123.35, 'ETHUSDT': 1_820.48})
     marks = bot.marks()
-    assert 'BTCUSDT' in fm.blocked_symbols(bot, 1_000.0, marks)         # 명목가 $60 > 최소 금액 $50인데 0.001개 미만
+    assert 'BTCUSDT' in fm.blocked_symbols(bot, 1_000.0 * K, marks)     # 명목가 $60 > 최소 금액 $50인데 0.001개 미만
     # 보류 사유도 실제 하한을 말해야 한다 — 최소 금액 $50이 아니라 최소 수량 0.001개 × 시세 ≈ $65
-    why = bot._size('BTCUSDT', fm._probe_signal(65_123.35), 65_123.35, 1_000.0, 1.0, 0.0)[2]
+    why = bot._size('BTCUSDT', fm._probe_signal(65_123.35), 65_123.35, 1_000.0 * K, 1.0, 0.0)[2]
     assert '필요 약 $65' in why and '필요 $50' not in why          # (뒤의 '계산 $60.00'은 위험 기준 금액)
-    assert 'ETHUSDT' in fm.blocked_symbols(bot, 333.0, marks)           # 명목가 $19.98 → 0.010개 = $18.2
-    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 340.0, marks)       # 명목가 $20.4 → 0.011개 = $20.03
+    assert 'ETHUSDT' in fm.blocked_symbols(bot, 333.0 * K, marks)       # 명목가 $19.98 → 0.010개 = $18.2
+    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 340.0 * K, marks)   # 명목가 $20.4 → 0.011개 = $20.03
     btc = fm.min_equity_for(bot, 'BTCUSDT', 65_123.35)
-    assert 1_085 < btc < 1_088                                           # 0.001개 × 시세 × (손절폭 10% ÷ 위험 0.6%)
+    base = 0.001 * 65_123.35 * fm.CHECK_SL_PCT / cfg.FUT_RISK_PCT        # 0.001개 × 시세 × (손절폭 10% ÷ 위험)
+    assert base <= btc < base * 1.003                                    # 0.6% $1,085~1,088 / 1.5% $434~435
     assert 'BTCUSDT' not in fm.blocked_symbols(bot, btc, marks)
     assert 'BTCUSDT' in fm.blocked_symbols(bot, btc * 0.999, marks)
-    assert abs(fm.min_equity_for(bot, 'BTCUSDT', 65_123.35, dds=0.5) - 2 * btc) < 6   # 낙폭 15%(위험 절반)면 두 배
+    assert abs(fm.min_equity_for(bot, 'BTCUSDT', 65_123.35, dds=0.5) - 2 * btc) < 6   # 낙폭 절반 규칙(위험 절반)이면 두 배
     # 금액이 최소 금액과 **정확히 같으면** 허용한다(바이낸스 기준도 '이상'): ETH 2,000 × 0.012개 = $24 = 최소 $24
     real['ETHUSDT'] = replace(real['ETHUSDT'], min_notional=Decimal('24'))
-    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 400.0, {**marks, 'ETHUSDT': (2_000.0, 0.0)})
+    assert 'ETHUSDT' not in fm.blocked_symbols(bot, 400.0 * K, {**marks, 'ETHUSDT': (2_000.0, 0.0)})
 
 
 def test_store_roundtrip():
@@ -813,17 +823,19 @@ def test_r2_repeg_gives_up_after_limit():
 
 
 def test_r3_daily_loss_limit_sees_losses_before_midnight():
-    """#3 어제 23:00 -6% 손절 → 오늘 00:01 판정에서 막힌다 (예전: 오늘 0시 이후만 세서 +0.0%)."""
+    """#3 어제 23:00 한도를 넘긴 손절 → 오늘 00:01 판정에서 막힌다 (예전: 오늘 0시 이후만 세서 +0.0%)."""
     bot, ex, store, msgs, clock = _bot()
+    loss = round(10_000 * (abs(cfg.FUT_DAILY_LOSS_LIMIT) + 0.02))     # 한도보다 2%p 큰 손실
+    eq = 10_000 - loss
     store.add_trade({'symbol': 'SOLUSDT', 'strategy': 'S6', 'side': 1, 'entry_ts': DAY0 - 5 * 3600_000,
-                     'exit_ts': DAY0 - 3600_000, 'net': -600.0, 'risk_usd': 50.0, 'mode': 'testnet'})
-    ex.equity = 9_400
-    assert bot.day_loss_pct(9_400) <= cfg.FUT_DAILY_LOSS_LIMIT
+                     'exit_ts': DAY0 - 3600_000, 'net': -float(loss), 'risk_usd': 50.0, 'mode': 'testnet'})
+    ex.equity = eq
+    assert bot.day_loss_pct(eq) <= cfg.FUT_DAILY_LOSS_LIMIT
     _with_breakout(ex)
     rep = bot.on_day_close()
     assert rep['entries'] == [] and any('일일 손실' in why for _, _, why in rep['skipped'])
     clock.ms += DAY_MS                                    # 24시간이 지나면 다시 진입
-    assert bot.day_loss_pct(9_400) == 0.0
+    assert bot.day_loss_pct(eq) == 0.0
 
 
 def test_r5_repeated_stop_failure_alerts_are_throttled():
