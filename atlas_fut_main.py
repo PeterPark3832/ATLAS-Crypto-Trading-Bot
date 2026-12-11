@@ -132,8 +132,8 @@ def load_settings(env: Optional[dict[str, str]] = None) -> Settings:
     if mode == 'testnet' and spot_key and key == spot_key:
         raise SystemExit('testnet 모드에 실계좌 키(BINANCE_API_KEY와 같은 값)가 들어 있습니다 — '
                          '데모 서버는 demo.binance.com 에서 발급한 데모 키만 받습니다')
-    db = Path(env.get('FUT_DB_FILE', '').strip()
-              or (APP_DIR / (cfg.FUT_PAPER_DB_FILE if mode == 'paper' else cfg.FUT_DB_FILE)))
+    default_db = {'paper': cfg.FUT_PAPER_DB_FILE, 'live': cfg.FUT_LIVE_DB_FILE}.get(mode, cfg.FUT_DB_FILE)
+    db = Path(env.get('FUT_DB_FILE', '').strip() or (APP_DIR / default_db))
     return Settings(mode=mode, base_url=base_url, api_key=key, api_secret=secret,
                     tg_token=env.get('TG_TOKEN', '').strip(), tg_chat_id=env.get('TG_CHAT_ID', '').strip(),
                     db_file=db, observe_equity=float(env.get('FUT_OBSERVE_EQUITY', '1000') or 1000),
