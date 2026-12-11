@@ -156,8 +156,11 @@ ALERT_COOLDOWN_SEC = 1800       # 같은 문제 알림은 30분에 한 번 (로�
 # ─────────────────────────────────────────────────────────────
 FUT_LIVE_BASE_URL = 'https://fapi.binance.com'
 FUT_TESTNET_BASE_URL = 'https://demo-fapi.binance.com'   # 바이낸스 선물 데모(테스트넷)
-FUT_DB_FILE = 'state/atlas_fut.db'
+FUT_DB_FILE = 'state/atlas_fut.db'                 # observe·testnet
 FUT_PAPER_DB_FILE = 'state/atlas_fut_paper.db'      # 모의 매매(paper) 전용 DB — 다른 모드와 섞이지 않게
+# 실계좌 전용 DB. testnet과 같은 DB를 쓰면 데모 자산 고점($5,000대)을 실계좌 고점으로 읽어 첫 점검에서 낙폭 정지가 걸리고,
+# 데모 포지션을 '봇이 꺼진 사이 청산된 실계좌 포지션'으로 정리하려 든다 (2026-12-12 실계좌 전환 전 발견)
+FUT_LIVE_DB_FILE = 'state/atlas_fut_live.db'
 FUT_PAPER_KILL_SWITCH = '/tmp/ATLAS_FUT_PAPER_STOP'
 PAPER_TICK_SEC = 5                  # 모의 거래소가 체결을 판정하는 최소 간격
 FUT_LOG_DIR = 'logs'

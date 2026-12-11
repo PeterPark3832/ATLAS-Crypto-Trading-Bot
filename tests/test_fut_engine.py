@@ -538,6 +538,19 @@ def test_live_mode_can_share_spot_key_but_testnet_cannot():
             pass
 
 
+def test_live_mode_keeps_its_own_db_apart_from_testnet():
+    """testnet → live 로 FUT_MODE만 바꾸면 같은 DB를 이어 쓰게 돼, 데모 자산 고점($5,000대)을 실계좌 고점으로 읽고
+    첫 점검에서 낙폭 정지가 걸렸다 (2026-12-12 전환 전 발견). 실계좌는 모드별 기본 DB가 따로다."""
+    live_env = {'FUT_MODE': 'live', 'FUT_LIVE_CONFIRM': cfg.FUT_LIVE_CONFIRM_PHRASE,
+                'BINANCE_API_KEY': 'spotkey', 'BINANCE_API_SECRET': 'spotsecret'}
+    envs = {'live': live_env, 'testnet': {'FUT_MODE': 'testnet', 'FUT_API_KEY': 'k', 'FUT_API_SECRET': 's'},
+            'observe': {}, 'paper': {'FUT_MODE': 'paper'}}
+    dbs = {m: fm.load_settings(e).db_file.name for m, e in envs.items()}
+    assert dbs == {'live': 'atlas_fut_live.db', 'testnet': 'atlas_fut.db', 'observe': 'atlas_fut.db',
+                   'paper': 'atlas_fut_paper.db'}
+    assert fm.load_settings({**live_env, 'FUT_DB_FILE': '/x/y.db'}).db_file.name == 'y.db'   # 명시하면 그 값
+
+
 def test_transfer_rebases_peak_after_first_run():
     bot, ex, store, msgs, _ = _bot()
     _settle(bot, 10_000)

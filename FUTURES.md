@@ -14,7 +14,7 @@ API 키는 현물 봇 키를 같이 쓰거나(Futures 권한 필요) 따로 줄 
 | `atlas_fut_paper.py` | 모의 거래소 — 실제 시세로 체결을 흉내 낸다 (paper 모드) |
 | `deploy/atlas-fut-paper.service` | 모의 매매 systemd 유닛 (testnet·live 봇과 같이 돌 수 있음) |
 | `deploy/atlas-fut.service` | systemd 유닛 |
-| `tests/test_fut_*.py` | 테스트 169개 — 가짜 거래소로 주문 흐름 전체, 장애 복구, 외부 검증 회귀(`test_r*`), 백테스트 스냅샷, 위험에 묶인 설정 일관성 |
+| `tests/test_fut_*.py` | 테스트 170개 — 가짜 거래소로 주문 흐름 전체, 장애 복구, 외부 검증 회귀(`test_r*`), 백테스트 스냅샷, 위험에 묶인 설정 일관성 |
 
 pandas·ccxt를 쓰지 않는다. 서버(1 vCPU / 1GB)에서 현물 봇과 메모리를 나눠 쓰고,
 2025-12-09 이후 손절 같은 조건부 주문은 `/fapi/v1/algoOrder` 로만 받기 때문이다.
@@ -307,9 +307,13 @@ FUT_MODE=paper python3 atlas_fut_main.py --check     # 거래 기록(건수·순
      (텔레그램 "출금 감지" 알림). 포지션이 있을 때 옮기면 다 닫힐 때까지 그 금액을 손실로 보고
      진입 크기를 70%(낙폭 5% 이상)·40%(8% 이상)로 줄인다. 현물 자산의 5% 미만을 옮기면 입출금으로 인식하지 않는다
    - 선물 봇은 켜져 있는 동안 넣고 빼도 된다 (매 점검마다 이체 기록으로 고점을 옮긴다)
-3. `.env`: `FUT_MODE=live`, `FUT_LIVE_CONFIRM=I_UNDERSTAND_REAL_MONEY`
+   - **live로 켜기 전에 먼저 옮겨 둘 것.** 빈 지갑으로 켠 뒤 처음 넣으면, 이체 기록이 1분 넘게 늦게 보일 때
+     그 입금이 고점에 두 번 더해져 가짜 낙폭(정지)이 걸릴 수 있다 — 걸리면 `--resume`
+3. `.env`: `FUT_MODE=live`, `FUT_LIVE_CONFIRM=I_UNDERSTAND_REAL_MONEY` (바꾸기 전 `.env` 백업은 저장소 밖에)
+   - 실계좌 기록은 `state/atlas_fut_live.db` 에 따로 쌓인다(testnet 의 `state/atlas_fut.db` 는 그대로 남음).
+     예전엔 같은 DB를 이어 써서 데모 자산 고점을 실계좌 고점으로 읽고 첫 점검에서 낙폭 정지가 걸렸다 (2026-12-12 전환 전 발견·수정)
 4. `--check` 로 `API 키: BINANCE_API_KEY (현물 봇과 공유)`, 단방향 모드, 멀티에셋 꺼짐, 최소 주문 미달 종목을
-   확인한 뒤 재시작
+   확인한 뒤 재시작. testnet 은 여기서 끝난다(같은 서비스). 데모에 남은 포지션은 데모 손절·익절로 정리된다
 
 > **소액 주의**: 자산이 작으면 최소 주문 기준 때문에 일부 진입이 빠진다. 기준은 두 가지이고 **둘 다** 넘어야 한다.
 > - 최소 금액: BTC $50 / BCH·ETC·ETH·LINK·LTC $20 / 나머지 14개 $5
@@ -344,7 +348,8 @@ FUT_MODE=paper python3 atlas_fut_main.py --check     # 거래 기록(건수·순
 | `touch /tmp/ATLAS_FUT_STOP` | 안전 종료 (포지션·보호주문 유지) |
 | `pytest tests/test_fut_*.py -q` | 선물 봇 테스트 |
 
-DB: `state/atlas_fut.db` (`fut_positions`, `fut_entries`, `fut_trades`, `fut_state`) · 로그: `logs/atlas_fut.log`
+DB: `state/atlas_fut_live.db` (live) · `state/atlas_fut.db` (observe·testnet) · `state/atlas_fut_paper.db` (paper) —
+표 `fut_positions`, `fut_entries`, `fut_trades`, `fut_state` · 로그: `logs/atlas_fut.log` (paper 는 `logs/atlas_fut_paper.log`)
 
 ## 운영 규칙: 손실이 날 때 무엇을 하고 무엇을 안 하나
 
@@ -394,7 +399,7 @@ R로 정한 기준(100건·200건·CUSUM)은 위험 크기와 상관없어 그�
 ```
 python3 - <<'PY'
 import sqlite3
-n, r, usd = sqlite3.connect('state/atlas_fut.db').execute(
+n, r, usd = sqlite3.connect('state/atlas_fut_live.db').execute(
     "select count(*), round(coalesce(sum(net_r), 0), 1), round(coalesce(sum(net), 0), 2) "
     "from fut_trades where mode = 'live'").fetchone()
 print(f'실거래 {n}건 | 누적 {r}R | 순손익 ${usd}')
